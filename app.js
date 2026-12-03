@@ -63,7 +63,96 @@ FILE_SHIFTS["2026-12-10"] = { "30710": "02:00 TO 11:00", "31930": "9:00 TO 6:00"
 FILE_SHIFTS["2026-12-11"] = { "30710": "02:00 TO 11:00", "31930": "9:00 TO 6:00", "36666": "AL", "38449": "9:00 TO 6:00", "31768": "02:00 TO 11:00" };
 
 // نص الشيفت من ملف الخطة الأسبوعية لتاريخ وموظف معينين (null إن لم يكن التاريخ داخل أسابيع الملف)
-const fileShift = (adminNo, date) => (FILE_SHIFTS[date] || {})[String(adminNo)] || null;
+// الخطة المرفوعة من ملف إكسل (UPLOADED_SHIFTS) تتفوق على المضمّنة لنفس التاريخ والموظف،
+// والمضمّنة (FILE_SHIFTS) تبقى بديلاً للتواريخ غير المشمولة بخطة مرفوعة.
+let UPLOADED_SHIFTS = {};      // { "2026-12-12": { "30710": "9:00 TO 6:00", ... } }
+let UPLOADED_PLAN_META = null; // { uploadedAt, fileName, weeks: ["2026-12-12", ...] }
+let shiftPlanLoaded = false;    // هل قُرئت الخطة المرفوعة من قاعدة البيانات بعد؟
+const fileShift = (adminNo, date) => {
+  const up = (UPLOADED_SHIFTS[date] || {})[String(adminNo)];
+  if(up) return up;
+  return (FILE_SHIFTS[date] || {})[String(adminNo)] || null;
+};
+// تحميل الخطة المرفوعة المحفوظة (صف shift_plan في جدول settings) — مرة واحدة لكل تحميل صفحة
+async function loadShiftPlan(){
+  if(shiftPlanLoaded) return;
+  shiftPlanLoaded = true;
+  try{
+    const raw = await db.setting("shift_plan", "");
+    if(raw){
+      const p = JSON.parse(raw);
+      if(p && p.shifts){
+        UPLOADED_SHIFTS = p.shifts || {};
+        UPLOADED_PLAN_META = { uploadedAt: p.uploadedAt || null, fileName: p.fileName || null, weeks: p.weeks || [] };
+      }
+    }
+  }catch(e){ /* تجاهل — تبقى الخطة المضمّنة */ }
+}
+
+// ---------- قراءة ملف خطة الشيفتات الأسبوعية (XLSX) ----------
+// صيغة الملف: كتل أسابيع متتالية في نفس الورقة — صف تواريخ (7 تواريخ سبت→جمعة)،
+// ثم صفوف موظفين (الاسم | الرقم الإداري | المنصب | شيفت السبت ... شيفت الجمعة)،
+// ثم صفوف ملخص MORNING/NIGHT/Full/OFF/TOTAL. تُتجاهل صفوف الموظفين غير الموجودين في التطبيق.
+function planCellToISO(v){
+  if(v == null || v === "") return null;
+  if(v instanceof Date && !isNaN(v)) return v.getFullYear() + "-" + String(v.getMonth()+1).padStart(2,"0") + "-" + String(v.getDate()).padStart(2,"0");
+  if(typeof v === "number" && v > 20000 && v < 80000){
+    // رقم تسلسلي لإكسل (أيام منذ 1899-12-30)
+    const ms = Math.round((v - 25569) * 86400 * 1000);
+    const d = new Date(ms);
+    return d.getUTCFullYear() + "-" + String(d.getUTCMonth()+1).padStart(2,"0") + "-" + String(d.getUTCDate()).padStart(2,"0");
+  }
+  const s = String(v).trim();
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if(m) return m[1] + "-" + m[2].padStart(2,"0") + "-" + m[3].padStart(2,"0");
+  m = s.match(/^(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})/);
+  if(m) return m[3] + "-" + m[2].padStart(2,"0") + "-" + m[1].padStart(2,"0");
+  return null;
+}
+const SUMMARY_ROW_RE = /^(MORNING|NIGHT|FULL|OFF|TOTAL)\b/i;
+function parseShiftPlanRows(rows, knownAdminNos){
+  // rows: مصفوفة صفوف (كل صف مصفوفة خلايا) من أول ورقة في الملف.
+  // تعيد { shifts, weeks, employeesFound, skippedEmployees, days }.
+  const known = new Set((knownAdminNos || []).map(String));
+  const shifts = {};
+  const weekStarts = new Set();
+  let skippedEmployees = 0;
+  const employeesSeen = new Set();
+  const isWeekRow = r => {
+    const dates = [];
+    for(let c = 0; c < r.length && dates.length < 7; c++){
+      const iso = planCellToISO(r[c]);
+      if(iso) dates.push(iso);
+    }
+    return dates.length === 7 && dates.every((d, idx) => idx === 0 || d === addDays(dates[0], idx)) ? dates : null;
+  };
+  let i = 0;
+  while(i < rows.length){
+    const dates = isWeekRow(rows[i] || []);
+    if(!dates){ i++; continue; }
+    weekStarts.add(dates[0]);
+    i++;
+    // صفوف الموظفين حتى صف فارغ أو صف ملخص أو صف تواريخ جديد
+    while(i < rows.length){
+      const r = rows[i] || [];
+      if(!r.some(c => String(c ?? "").trim() !== "")) break; // صف فارغ
+      if(SUMMARY_ROW_RE.test(String(r[0] ?? "").trim())) break;
+      if(isWeekRow(r)) break;
+      const adminNo = String(r[1] ?? "").trim();
+      if(!adminNo){ i++; continue; }
+      if(!known.has(adminNo)){ skippedEmployees++; i++; continue; }
+      employeesSeen.add(adminNo);
+      for(let k = 0; k < 7; k++){
+        const txt = String(r[3 + k] ?? "").trim();
+        if(!txt) continue;
+        (shifts[dates[k]] = shifts[dates[k]] || {})[adminNo] = txt;
+      }
+      i++;
+    }
+  }
+  return { shifts, weeks: [...weekStarts].sort(), employeesFound: employeesSeen.size,
+           skippedEmployees, days: Object.keys(shifts).length };
+}
 // شارة عرض نص الشيفت من الملف: OFF رمادي، AL إجازة سنوية، وقت الشيفت أزرق
 function fileShiftBadge(txt){
   if(txt === "OFF") return '<span class="badge b-gray">OFF — أجازة</span>';
@@ -253,7 +342,10 @@ async function restoreSession(){
   const id = sessionStorage.getItem("bt_session");
   if(!id) return false;
   const rows = await db.all("employees", { id });
-  if(rows.length){ currentUser = rows[0]; enterApp(); return true; }
+  // استخدم setSession (لا تعييناً مباشراً لـ currentUser) حتى يُملأ الشريط العلوي
+  // بالاسم والدور ويمر الدخول المستعاد بنفس مسار الدخول اليدوي تماماً —
+  // وإلا بقي #whoami فارغاً، ولو تغيّر منطق الدخول لاحقاً فقد يُعامل المدير بلا دور.
+  if(rows.length){ setSession(rows[0]); return true; }
   sessionStorage.removeItem("bt_session");
   return false;
 }
@@ -402,6 +494,7 @@ async function renderEmpAssigned(){
 }
 
 async function renderEmpSchedule(){
+  await loadShiftPlan();
   const ws = weekStart();
   const table = $("#emp-schedule-table");
   const shifts = await ensureWeekShifts(ws);
@@ -692,6 +785,8 @@ function currentWeekRange(){
   return { from: ws, to: addDays(ws, 6) };
 }
 async function renderShifts(){
+  await loadShiftPlan();
+  renderShiftPlanStatus();
   if(!shiftsFrom || !shiftsTo){ const r = currentWeekRange(); shiftsFrom = r.from; shiftsTo = r.to; }
   let from = shiftsFrom, to = shiftsTo;
   if(from > to){ const t = from; from = to; to = t; shiftsFrom = from; shiftsTo = to; }
@@ -788,6 +883,76 @@ $("#shifts-to").addEventListener("change", e => {
 $("#shifts-prev").addEventListener("click", () => { shiftsFrom = addDays(shiftsFrom, -7); shiftsTo = addDays(shiftsTo, -7); renderShifts(); });
 $("#shifts-next").addEventListener("click", () => { shiftsFrom = addDays(shiftsFrom, 7); shiftsTo = addDays(shiftsTo, 7); renderShifts(); });
 $("#shifts-current").addEventListener("click", () => { const r = currentWeekRange(); shiftsFrom = r.from; shiftsTo = r.to; renderShifts(); });
+
+// ===== رفع ملف خطة الشيفتات الأسبوعية (المدير فقط) =====
+// تُحفظ الخطة المرفوعة في صف shift_plan بجدول settings (نص JSON) فتظهر لكل المستخدمين
+// وعلى كل الأجهزة، وتتفوق على الخطة المضمّنة لنفس التاريخ والموظف.
+// لا حاجة لجدول جديد في Supabase.
+function renderShiftPlanStatus(){
+  const el = $("#shift-plan-status");
+  if(!el) return;
+  if(el.innerHTML.trim() !== "") return; // لا تمسح رسالة نجاح/خطأ حديثة
+  if(UPLOADED_PLAN_META && UPLOADED_PLAN_META.weeks && UPLOADED_PLAN_META.weeks.length){
+    const w = UPLOADED_PLAN_META.weeks;
+    const when = UPLOADED_PLAN_META.uploadedAt ? new Date(UPLOADED_PLAN_META.uploadedAt).toLocaleString("ar-EG") : "";
+    el.innerHTML = `<div class="note">آخر خطة مرفوعة: ${esc(UPLOADED_PLAN_META.fileName || "")} — ${w.length} ${w.length === 1 ? "أسبوع" : "أسابيع"} (من ${fmtDate(w[0])} إلى ${fmtDate(addDays(w[w.length-1], 6))})${when ? " • رُفعت " + esc(when) : ""}.</div>`;
+  } else {
+    el.innerHTML = `<div class="note">لم يتم رفع ملف خطة بعد — تُعرض خطة 14 نوفمبر – 11 ديسمبر 2026 المضمّنة. ارفع ملف الأسبوع الجديد لتحديث الشيفتات.</div>`;
+  }
+}
+function loadXLSXLib(){
+  if(window.XLSX) return Promise.resolve(true);
+  if(loadXLSXLib._p) return loadXLSXLib._p;
+  loadXLSXLib._p = new Promise(res => {
+    const s = document.createElement("script");
+    s.src = "https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js";
+    s.onload = () => res(!!window.XLSX);
+    s.onerror = () => res(false);
+    document.head.appendChild(s);
+  });
+  return loadXLSXLib._p;
+}
+async function handleShiftPlanUpload(){
+  if(!currentUser || currentUser.role !== "manager") return;
+  const input = $("#shift-plan-file");
+  const status = $("#shift-plan-status");
+  const file = input.files && input.files[0];
+  if(!file){ status.innerHTML = `<div class="err">اختر ملف خطة الشيفتات (.xlsx) أولاً.</div>`; return; }
+  const btn = $("#btn-shift-plan-upload");
+  btn.disabled = true;
+  status.innerHTML = `<div class="note"><span class="spin"></span>جارٍ قراءة الملف…</div>`;
+  try{
+    const ok = await loadXLSXLib();
+    if(!ok) throw new Error("تعذّر تحميل مكتبة قراءة ملفات الإكسل — تأكد من الاتصال بالإنترنت وحاول مجدداً.");
+    const buf = await file.arrayBuffer();
+    const wb = XLSX.read(buf, { type: "array" });
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    if(!ws) throw new Error("الملف بلا أوراق — تأكد أنه ملف إكسل صالح.");
+    const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "", raw: true });
+    const emps = await getEmployees();
+    const parsed = parseShiftPlanRows(rows, emps.map(e => e.admin_no));
+    if(!parsed.weeks.length || !parsed.employeesFound){
+      throw new Error("تعذّرت قراءة الملف — تأكد أنه ملف خطة الشيفتات الأسبوعية بنفس صيغة الملف الحالي (صف تواريخ، وصفوف موظفين برقم إداري وأوقات شيفت لكل يوم).");
+    }
+    // دمج مع الخطة المرفوعة السابقة (الملف الجديد يتفوق على القديم لنفس التاريخ والموظف)
+    const merged = JSON.parse(JSON.stringify(UPLOADED_SHIFTS || {}));
+    for(const d in parsed.shifts){ merged[d] = { ...(merged[d] || {}), ...parsed.shifts[d] }; }
+    const weeks = [...new Set([...(UPLOADED_PLAN_META?.weeks || []), ...parsed.weeks])].sort();
+    const meta = { uploadedAt: new Date().toISOString(), fileName: file.name, weeks };
+    await db.setSetting("shift_plan", JSON.stringify({ ...meta, shifts: merged }));
+    UPLOADED_SHIFTS = merged;
+    UPLOADED_PLAN_META = meta;
+    const rangeTxt = "من " + fmtDate(parsed.weeks[0]) + " إلى " + fmtDate(addDays(parsed.weeks[parsed.weeks.length-1], 6));
+    status.innerHTML = `<div class="ok">تم رفع الخطة وتطبيقها ✓ — ${parsed.weeks.length} ${parsed.weeks.length === 1 ? "أسبوع" : "أسابيع"} (${rangeTxt})، ${parsed.days} يوم، ${parsed.employeesFound} موظفين.${parsed.skippedEmployees ? " تم تجاهل " + parsed.skippedEmployees + " صف لموظفين غير موجودين في التطبيق." : ""}</div>`;
+    input.value = "";
+    await renderShifts();
+  }catch(err){
+    status.innerHTML = `<div class="err">${esc(err.message || err)}</div>`;
+  }finally{
+    btn.disabled = false;
+  }
+}
+$("#btn-shift-plan-upload").addEventListener("click", handleShiftPlanUpload);
 // ضغطتان على خانة شيفت يدوية تعيدها للوضع الافتراضي (حذف التعديل اليدوي) — للمدير فقط
 document.addEventListener("dblclick", async e => {
   const cell = e.target.closest(".shiftcell");

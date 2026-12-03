@@ -305,8 +305,17 @@ footer{color:var(--muted);font-size:12px;text-align:center;padding:20px}
 
       <div id="mgr-shifts" class="tabpanel hidden">
         <div class="card">
+          <h2>رفع ملف خطة الشيفتات الأسبوعية</h2>
+          <p class="sub">ارفع ملف الإكسل الأسبوعي الجديد (بنفس صيغة الملف الحالي: كتل أسابيع، صف تواريخ، وصفوف موظفين برقم إداري وأوقات شيفت). تُطبَّق الخطة الجديدة على كل الأجهزة وتتفوق على الخطة المضمّنة لنفس التواريخ، وتبقى خطة 14 نوفمبر – 11 ديسمبر للتواريخ غير المشمولة.</p>
+          <div class="row" style="align-items:flex-end">
+            <div style="flex:2;min-width:200px"><label>ملف الخطة (.xlsx)</label><input type="file" id="shift-plan-file" accept=".xlsx,.xls"></div>
+            <div><button class="btn" type="button" id="btn-shift-plan-upload">رفع وتطبيق الخطة</button></div>
+          </div>
+          <div id="shift-plan-status" style="margin-top:10px"></div>
+        </div>
+        <div class="card">
           <h2>جدول الشيفتات الأسبوعي</h2>
-          <p class="sub">الأسابيع من 14 نوفمبر إلى 11 ديسمبر 2026 تعرض نص الشيفت كما هو في ملف خطة العمل الأسبوعية ولا تُعدَّل من هنا. خارج هذه الأسابيع اضغط على أي خانة لتبديل نوع الشيفت: صباحي ← مسائي ← أجازة ← إجازة مسجلة، واضغط مرتين على الخانة لإعادتها للوضع الافتراضي. حدد الفترة من/إلى أو تنقّل بين الأسابيع بالأزرار — العرض يبدأ دائماً من يوم السبت.</p>
+          <p class="sub">الأسابيع من 14 نوفمبر إلى 11 ديسمبر 2026 تعرض نص الشيفت كما هو في ملف خطة العمل الأسبوعية ولا تُعدَّل من هنا — وكذلك أي خطة أسبوعية جديدة ترفعها من البطاقة أعلاه. خارج هذه الأسابيع اضغط على أي خانة لتبديل نوع الشيفت: صباحي ← مسائي ← أجازة ← إجازة مسجلة، واضغط مرتين على الخانة لإعادتها للوضع الافتراضي. حدد الفترة من/إلى أو تنقّل بين الأسابيع بالأزرار — العرض يبدأ دائماً من يوم السبت.</p>
           <div class="row" style="margin-bottom:10px">
             <div><label>من تاريخ</label><input id="shifts-from" type="date"></div>
             <div><label>إلى تاريخ</label><input id="shifts-to" type="date"></div>
@@ -399,6 +408,6 @@ footer{color:var(--muted);font-size:12px;text-align:center;padding:20px}
 </main>
 <footer>Branch Tracker — adidas Originals Alexandria (STADICCA)</footer>
 <button id="btn-top" class="hidden" type="button" title="الرجوع للأعلى">↑ الأعلى</button>
-<script src="app.js"></script>
+<script src="app.js?v=20261203b"></script>
 </body>
 </html>

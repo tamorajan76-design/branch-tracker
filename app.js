@@ -1,0 +1,928 @@
+/* =====================================================================
+   Branch Tracker — adidas Originals Alexandria (STADICCA)
+   Single-file app logic. Data persists in Supabase (free tier).
+   If Supabase is not configured yet, the app offers a browser-only
+   preview mode (localStorage) — real multi-device use needs Supabase.
+   ===================================================================== */
+
+// ---------- CONFIG: fill these in after creating the Supabase project ----------
+const SUPABASE_URL = "https://dcqmhrgaqehybhdzsyzd.supabase.co";
+const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRjcW1ocmdhcWVoeWJoZHpzeXpkIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTYyNTI3MTcsImV4cCI6MjExMTgyODcxN30.xG7yhSSZ0HWu5aYRCxdoDe0EfNzYAtMjk2O5MOlmRDA";
+// -------------------------------------------------------------------------------
+
+const BRANCH = "adidas Originals Alexandria — STADICCA";
+const DAY_NAMES = ["الأحد","الاثنين","الثلاثاء","الأربعاء","الخميس","الجمعة","السبت"];
+const SHIFT_LABEL = { morning:"صباحي", evening:"مسائي", off:"أجازة", leave:"إجازة" };
+const SHIFT_TIME  = { morning:"09:00–18:00", evening:"13:00–22:00" };
+
+// نوفمبر 2026 — أرقام حقيقية من تقرير المبيعات (مرجع فقط، لا تُحسب ضمن أيام الإدخال)
+const NOV_2026_REF = { target: 1500000, actual: 1163802, upt: 1.63, companyUpt: 1.84 };
+
+// بيانات الفريق الحقيقية (تُزرع في قاعدة البيانات عند أول تشغيل إن كانت فارغة)
+const SEED_EMPLOYEES = [
+  { admin_no:"30710", name:"Tamer Amin",     role:"manager",   day_off:"الأربعاء" },
+  { admin_no:"31930", name:"Ahmed Emad",     role:"deputy",    day_off:"الاثنين" },
+  { admin_no:"36666", name:"Moatasem Saif",  role:"supervisor",day_off:"السبت"   },
+  { admin_no:"38449", name:"Esraa Ahmed",    role:"sales",     day_off:"الأحد"   },
+  { admin_no:"31768", name:"Sherif Mostafa", role:"sales",     day_off:"الثلاثاء"},
+];
+const ROLE_LABEL = { manager:"مدير الفرع", deputy:"نائب المدير", supervisor:"مشرف", sales:"بائع" };
+
+// ============================== STORE LAYER =================================
+let MODE = "setup";           // 'supabase' | 'local' | 'setup'
+let sb = null;                // Supabase client
+
+const LS_KEY = "bt_data_v1";
+function lsLoad(){
+  try { return JSON.parse(localStorage.getItem(LS_KEY)) || null; } catch(e){ return null; }
+}
+function lsSave(data){ localStorage.setItem(LS_KEY, JSON.stringify(data)); }
+function lsInit(){
+  let d = lsLoad();
+  if(!d){
+    d = { employees:[], tasks:[], daily_checks:[], shifts:[], inventory_sessions:[],
+          inventory_lines:[], sales_days:[], leaves:[], settings:[] };
+    lsSave(d);
+  }
+  return d;
+}
+const uid = () => "id_" + Date.now().toString(36) + Math.random().toString(36).slice(2,8);
+
+const db = {
+  async all(table, filters){
+    if(MODE === "supabase"){
+      let q = sb.from(table).select("*");
+      if(filters) for(const k in filters) q = q.eq(k, filters[k]);
+      const { data, error } = await q;
+      if(error) throw error;
+      return data || [];
+    }
+    const d = lsInit();
+    let rows = d[table] || [];
+    if(filters) rows = rows.filter(r => Object.keys(filters).every(k => String(r[k]) === String(filters[k])));
+    return rows;
+  },
+  async insert(table, row){
+    if(MODE === "supabase"){
+      const { data, error } = await sb.from(table).insert(row).select().single();
+      if(error) throw error;
+      return data;
+    }
+    const d = lsInit();
+    const r = { id: uid(), created_at: new Date().toISOString(), ...row };
+    d[table].push(r); lsSave(d);
+    return r;
+  },
+  async update(table, id, patch){
+    if(MODE === "supabase"){
+      const { data, error } = await sb.from(table).update(patch).eq("id", id).select().single();
+      if(error) throw error;
+      return data;
+    }
+    const d = lsInit();
+    const r = (d[table] || []).find(x => x.id === id);
+    if(r){ Object.assign(r, patch); lsSave(d); }
+    return r;
+  },
+  async remove(table, id){
+    if(MODE === "supabase"){
+      const { error } = await sb.from(table).delete().eq("id", id);
+      if(error) throw error;
+    } else {
+      const d = lsInit();
+      d[table] = (d[table] || []).filter(x => x.id !== id); lsSave(d);
+    }
+  },
+  // upsert by a set of conflict columns (used for shifts + daily_checks)
+  async upsert(table, row, conflictCols){
+    if(MODE === "supabase"){
+      const { data, error } = await sb.from(table)
+        .upsert(row, { onConflict: conflictCols.join(",") }).select().single();
+      if(error) throw error;
+      return data;
+    }
+    const d = lsInit();
+    const rows = d[table] || [];
+    const i = rows.findIndex(x => conflictCols.every(c => String(x[c]) === String(row[c])));
+    if(i >= 0){ Object.assign(rows[i], row); lsSave(d); return rows[i]; }
+    const r = { id: uid(), created_at: new Date().toISOString(), ...row };
+    rows.push(r); lsSave(d); return r;
+  },
+  async setting(key, fallback){
+    const rows = await this.all("settings", { setting_key: key });
+    if(rows.length) return rows[0].value;
+    return fallback;
+  },
+  async setSetting(key, value){
+    const rows = await this.all("settings", { setting_key: key });
+    if(rows.length) return this.update("settings", rows[0].id, { value: String(value) });
+    return this.insert("settings", { setting_key: key, value: String(value) });
+  }
+};
+
+// ============================== HELPERS =====================================
+const $  = s => document.querySelector(s);
+const $$ = s => Array.from(document.querySelectorAll(s));
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const todayStr = (d) => { const x = d ? new Date(d) : new Date(); return x.toISOString().slice(0,10); };
+const fmtDate = s => { if(!s) return "—"; const d = new Date(s + "T00:00:00"); return DAY_NAMES[d.getDay()] + " " + d.getDate() + "/" + (d.getMonth()+1); };
+const fmtMoney = n => Number(n || 0).toLocaleString("en-US");
+const monthKey = d => (d || todayStr()).slice(0,7);
+const weekStart = d => { const x = new Date((d || todayStr()) + "T00:00:00"); x.setDate(x.getDate() - x.getDay()); return x.toISOString().slice(0,10); };
+const addDays = (s, n) => { const x = new Date(s + "T00:00:00"); x.setDate(x.getDate() + n); return x.toISOString().slice(0,10); };
+
+async function sha256hex(str){
+  try{
+    if(window.crypto && crypto.subtle){
+      const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
+      return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2,"0")).join("");
+    }
+  }catch(e){}
+  // fallback ضعيف — يعمل فقط عند فتح الملف مباشرة بدون https
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for(let i=0;i<str.length;i++){ const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761); h2 = Math.imul(h2 ^ ch, 1597334677); }
+  return "fb_" + (h1 >>> 0).toString(16) + (h2 >>> 0).toString(16);
+}
+const hashPassword = (adminNo, pw) => sha256hex(adminNo + ":" + pw);
+
+function downloadCSV(filename, rows){
+  const head = rows[0] || [];
+  const csv = "\uFEFF" + rows.map(r => r.map(c => '"' + String(c ?? "").replace(/"/g,'""') + '"').join(",")).join("\n");
+  const blob = new Blob([csv], { type:"text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = filename; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+function showMsg(el, text, kind){
+  el.innerHTML = text ? `<div class="${kind || "note"}">${esc(text)}</div>` : "";
+}
+function compressPhoto(file){
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const max = 800, scale = Math.min(1, max / Math.max(img.width, img.height));
+        const c = document.createElement("canvas");
+        c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        resolve(c.toDataURL("image/jpeg", 0.7));
+      };
+      img.onerror = reject;
+      img.src = reader.result;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+// ============================== AUTH ========================================
+let currentUser = null;
+let pendingFirstLogin = null; // employee row awaiting password setup
+
+function showView(id){
+  ["view-setup","view-login","view-app"].forEach(v => $("#" + v).classList.toggle("hidden", v !== id));
+  $("#userbar").classList.toggle("hidden", id !== "view-app");
+}
+function setSession(emp){
+  currentUser = emp;
+  sessionStorage.setItem("bt_session", emp.id);
+  $("#whoami").textContent = emp.name + " • " + ROLE_LABEL[emp.role] + " • " + emp.admin_no;
+  enterApp();
+}
+function enterApp(){
+  showView("view-app");
+  const isMgr = currentUser.role === "manager";
+  $("#mgr-view").classList.toggle("hidden", !isMgr);
+  $("#emp-view").classList.toggle("hidden", isMgr);
+  renderCurrent();
+}
+async function restoreSession(){
+  const id = sessionStorage.getItem("bt_session");
+  if(!id) return false;
+  const rows = await db.all("employees", { id });
+  if(rows.length){ currentUser = rows[0]; enterApp(); return true; }
+  sessionStorage.removeItem("bt_session");
+  return false;
+}
+function doLogout(){
+  currentUser = null;
+  sessionStorage.removeItem("bt_session");
+  showView("view-login");
+}
+
+// ============================== SEED ========================================
+async function ensureSeed(){
+  const emps = await db.all("employees");
+  if(emps.length === 0){
+    for(const e of SEED_EMPLOYEES){
+      try { await db.upsert("employees", { ...e, password_hash: null }, ["admin_no"]); }
+      catch(err){ await db.insert("employees", { ...e, password_hash: null }); }
+    }
+  }
+  const t = await db.setting("target_2026-11", null);
+  if(t === null) await db.setSetting("target_2026-11", String(NOV_2026_REF.target));
+}
+
+// ============================== TABS ========================================
+function bindTabs(containerId, onSwitch){
+  const box = $("#" + containerId);
+  box.addEventListener("click", e => {
+    const b = e.target.closest(".tab"); if(!b) return;
+    box.querySelectorAll(".tab").forEach(t => t.classList.remove("active"));
+    b.classList.add("active");
+    const view = b.closest("#emp-view, #mgr-view");
+    view.querySelectorAll(".tabpanel").forEach(p => p.classList.add("hidden"));
+    $("#" + b.dataset.tab).classList.remove("hidden");
+    if(onSwitch) onSwitch(b.dataset.tab);
+  });
+}
+function activeTab(viewId){
+  const el = $("#" + viewId + " .tab.active");
+  return el ? el.dataset.tab : null;
+}
+async function renderCurrent(){
+  if(!currentUser) return;
+  if(currentUser.role === "manager"){
+    const t = activeTab("mgr-view") || "mgr-dash";
+    ({ "mgr-dash": renderMgrDash, "mgr-assign": renderAssign, "mgr-shifts": renderShifts,
+       "mgr-inv": renderInventory, "mgr-sales": renderSales, "mgr-team": renderTeam,
+       "mgr-reports": renderReports })[t]?.();
+  } else {
+    const t = activeTab("emp-view") || "emp-tasks";
+    ({ "emp-tasks": renderEmpToday, "emp-assigned": renderEmpAssigned,
+       "emp-schedule": renderEmpSchedule, "emp-evals": renderEmpEvals })[t]?.();
+  }
+}
+
+// ============================== SHARED QUERIES ==============================
+async function getEmployees(){ return (await db.all("employees")).sort((a,b) => a.admin_no.localeCompare(b.admin_no)); }
+async function getTasksFor(empId, date){
+  const all = await db.all("tasks", { employee_id: empId });
+  return all.filter(t => t.is_recurring || t.due_date === date || (t.due_date && t.due_date < date));
+}
+async function getCheck(taskId, empId, date){
+  const rows = await db.all("daily_checks", { task_id: taskId, employee_id: empId, check_date: date });
+  return rows[0] || null;
+}
+async function empStats(emp, from, to){
+  const tasks = await db.all("tasks", { employee_id: emp.id });
+  const checks = (await db.all("daily_checks", { employee_id: emp.id }))
+    .filter(c => c.check_date >= from && c.check_date <= to);
+  const recurring = tasks.filter(t => t.is_recurring).length;
+  const oneOff = tasks.filter(t => !t.is_recurring && t.due_date >= from && t.due_date <= to).length;
+  let workDays = 0;
+  const leaves = await db.all("leaves", { employee_id: emp.id });
+  const leaveSet = new Set(leaves.map(l => l.leave_date));
+  for(let d = from; d <= to; d = addDays(d, 1)){
+    const dn = DAY_NAMES[new Date(d + "T00:00:00").getDay()];
+    if(dn !== emp.day_off && !leaveSet.has(d)) workDays++;
+  }
+  const expected = oneOff + recurring * workDays;
+  const approved = checks.filter(c => c.status === "approved").length;
+  const submitted = checks.filter(c => c.status === "submitted").length;
+  const rated = checks.filter(c => c.status === "approved" && c.quality_rating);
+  const avgQ = rated.length ? (rated.reduce((s,c) => s + c.quality_rating, 0) / rated.length) : null;
+  return { expected, approved, submitted, avgQ, checks: checks.length };
+}
+
+// ============================== EMPLOYEE VIEW ===============================
+function taskCard(t, check, opts){
+  const isMgr = !!opts?.manager;
+  const due = t.is_recurring ? "مهمة يومية متكررة" : ("التنفيذ: " + fmtDate(t.due_date) + (t.due_time ? " • " + t.due_time : ""));
+  const prio = t.priority === "high" ? '<span class="badge b-high">مهمة</span>'
+             : t.priority === "low" ? '<span class="badge b-low">عادية</span>'
+             : '<span class="badge b-med">متوسطة</span>';
+  const overdue = !t.is_recurring && t.due_date && t.due_date < todayStr() && (!check || check.status !== "approved");
+  let statusHtml = "";
+  if(!check) statusHtml = overdue ? '<span class="badge b-ret">متأخرة</span>' : '<span class="badge b-gray">لم تُنفذ بعد</span>';
+  else if(check.status === "submitted") statusHtml = '<span class="badge b-wait">بانتظار المراجعة</span>';
+  else if(check.status === "approved") statusHtml = '<span class="badge b-done">معتمدة ✓</span>' + (check.quality_rating ? ` <span class="stars">${"★".repeat(check.quality_rating)}${"☆".repeat(5-check.quality_rating)}</span>` : "");
+  else if(check.status === "returned") statusHtml = '<span class="badge b-ret">أُرجعت — راجع ملاحظة المدير</span>';
+
+  let acts = "";
+  if(!isMgr && (!check || check.status === "returned")){
+    acts = `<div class="acts">
+      ${t.requires_photo ? `<label style="flex:1;min-width:160px">صورة الإثبات (مطلوبة)<input type="file" accept="image/*" data-photo-for="${t.id}"></label>` : ""}
+      <button class="btn small" data-submit-task="${t.id}">${check ? "إعادة التنفيذ" : "تنفيذ المهمة"}</button>
+    </div>`;
+  }
+  const note = (check && check.status === "returned" && check.manager_note)
+    ? `<div class="note" style="margin-top:8px">ملاحظة المدير: ${esc(check.manager_note)}</div>` : "";
+  const photo = (check && check.photo_url)
+    ? `<img class="photo" src="${check.photo_url}" alt="صورة الإثبات">` : "";
+  return `<div class="task" data-task="${t.id}">
+    <div class="t">${esc(t.title)} ${prio} ${t.requires_photo ? '<span class="badge b-info">صورة إثبات</span>' : ""}</div>
+    <div class="m">${due}${t.details ? " — " + esc(t.details) : ""}</div>
+    <div style="margin-top:6px">${statusHtml}</div>
+    ${note}${photo}${acts}
+  </div>`;
+}
+
+async function renderEmpToday(){
+  const today = todayStr();
+  $("#emp-tasks-date").textContent = fmtDate(today) + " • " + BRANCH;
+  const tasks = await getTasksFor(currentUser.id, today);
+  const box = $("#emp-today-list");
+  if(!tasks.length){ box.innerHTML = `<div class="note">لا توجد مهام لك اليوم بعد. سيظهر هنا ما يوزعه عليك المدير.</div>`; return; }
+  let html = "";
+  for(const t of tasks){
+    const date = t.is_recurring ? today : t.due_date;
+    const check = await getCheck(t.id, currentUser.id, date);
+    html += taskCard(t, check, {});
+  }
+  box.innerHTML = html;
+}
+
+async function renderEmpAssigned(){
+  const tasks = (await db.all("tasks", { employee_id: currentUser.id }))
+    .sort((a,b) => (b.due_date || "9999").localeCompare(a.due_date || "9999"));
+  const box = $("#emp-assigned-list");
+  if(!tasks.length){ box.innerHTML = `<div class="note">لا توجد مهام موزعة عليك بعد.</div>`; return; }
+  let html = "";
+  for(const t of tasks){
+    const date = t.is_recurring ? todayStr() : t.due_date;
+    const check = t.is_recurring ? await getCheck(t.id, currentUser.id, todayStr())
+                                  : await getCheck(t.id, currentUser.id, t.due_date);
+    html += taskCard(t, check, {});
+  }
+  box.innerHTML = html;
+}
+
+async function renderEmpSchedule(){
+  const ws = weekStart();
+  const table = $("#emp-schedule-table");
+  const shifts = await ensureWeekShifts(ws);
+  const mine = shifts.filter(s => s.employee_id === currentUser.id);
+  let html = "<tr><th>اليوم</th><th>الشيفت</th><th>الوقت</th></tr>";
+  for(let i = 0; i < 7; i++){
+    const d = addDays(ws, i);
+    const dn = DAY_NAMES[new Date(d + "T00:00:00").getDay()];
+    const s = mine.find(x => x.shift_date === d);
+    const type = s ? s.shift_type : "morning";
+    html += `<tr><td>${dn} ${new Date(d+"T00:00:00").getDate()}/${new Date(d+"T00:00:00").getMonth()+1}</td>
+      <td>${SHIFT_LABEL[type] || type}</td><td>${SHIFT_TIME[type] || "—"}</td></tr>`;
+  }
+  table.innerHTML = html;
+}
+
+async function renderEmpEvals(){
+  const from = monthKey() + "-01";
+  const to = todayStr();
+  const st = await empStats(currentUser, from, to);
+  const sales = (await db.all("sales_days", { employee_id: currentUser.id }))
+    .filter(s => s.sale_date >= from && s.sale_date <= to);
+  const net = sales.reduce((s,x) => s + Number(x.net_amount || 0), 0);
+  $("#emp-eval-kpis").innerHTML = `
+    <div class="kpi"><div class="n">${st.expected ? Math.round(st.approved / st.expected * 100) : 0}%</div><div class="l">إنجاز هذا الشهر</div></div>
+    <div class="kpi"><div class="n">${st.approved}/${st.expected}</div><div class="l">مهام معتمدة</div></div>
+    <div class="kpi"><div class="n">${st.avgQ ? st.avgQ.toFixed(1) + " / 5" : "—"}</div><div class="l">متوسط تقييم الجودة</div></div>
+    <div class="kpi"><div class="n">${fmtMoney(net)}</div><div class="l">مبيعاتك (جنيه)</div></div>`;
+  const checks = (await db.all("daily_checks", { employee_id: currentUser.id }))
+    .filter(c => c.status === "approved" && c.check_date >= from)
+    .sort((a,b) => b.check_date.localeCompare(a.check_date)).slice(0, 20);
+  const tasks = await db.all("tasks", { employee_id: currentUser.id });
+  const tmap = Object.fromEntries(tasks.map(t => [t.id, t]));
+  $("#emp-eval-list").innerHTML = checks.length
+    ? checks.map(c => `<div class="task"><div class="t">${esc(tmap[c.task_id]?.title || "مهمة")}</div>
+        <div class="m">${fmtDate(c.check_date)} • <span class="stars">${"★".repeat(c.quality_rating || 0)}${"☆".repeat(5 - (c.quality_rating || 0))}</span>
+        ${c.manager_note ? " • " + esc(c.manager_note) : ""}</div></div>`).join("")
+    : `<div class="note">لا توجد تقييمات معتمدة لك بعد هذا الشهر.</div>`;
+}
+
+// submit task (employee) — delegated click handler
+document.addEventListener("click", async e => {
+  const btn = e.target.closest("[data-submit-task]");
+  if(!btn) return;
+  const taskId = btn.dataset.submitTask;
+  const card = btn.closest(".task");
+  const tasks = await db.all("tasks", { id: taskId });
+  const t = tasks[0]; if(!t) return;
+  const date = t.is_recurring ? todayStr() : t.due_date;
+  let photoData = null;
+  if(t.requires_photo){
+    const fileInput = card.querySelector(`[data-photo-for="${taskId}"]`);
+    const file = fileInput && fileInput.files[0];
+    if(!file){ alert("هذه المهمة تتطلب صورة إثبات — التقط صورة أو اخترها أولاً."); return; }
+    try { photoData = await compressPhoto(file); }
+    catch(err){ alert("تعذر قراءة الصورة، حاول مرة أخرى."); return; }
+  }
+  btn.disabled = true;
+  const existing = await getCheck(taskId, currentUser.id, date);
+  const payload = { task_id: taskId, employee_id: currentUser.id, check_date: date,
+    status: "submitted", submitted_at: new Date().toISOString(),
+    ...(photoData ? { photo_url: photoData } : {}) };
+  if(existing) await db.update("daily_checks", existing.id, payload);
+  else await db.upsert("daily_checks", payload, ["task_id","employee_id","check_date"]);
+  await renderCurrent();
+});
+
+// ============================== MANAGER: DASHBOARD ==========================
+async function renderMgrDash(){
+  const today = todayStr();
+  $("#mgr-dash-date").textContent = fmtDate(today) + " • " + BRANCH;
+  const emps = await getEmployees();
+  const nonMgr = emps.filter(e => e.role !== "manager");
+  let total = 0, approved = 0, submitted = 0, returned = 0;
+  const per = [];
+  for(const emp of nonMgr){
+    const tasks = await getTasksFor(emp.id, today);
+    let ap = 0, sub = 0, ret = 0;
+    const remaining = [];
+    for(const t of tasks){
+      const date = t.is_recurring ? today : t.due_date;
+      const c = await getCheck(t.id, emp.id, date);
+      if(c?.status === "approved") ap++;
+      else if(c?.status === "submitted") sub++;
+      else if(c?.status === "returned"){ ret++; remaining.push(t); }
+      else remaining.push(t);
+    }
+    total += tasks.length; approved += ap; submitted += sub; returned += ret;
+    per.push({ emp, total: tasks.length, approved: ap, remaining });
+  }
+  const pct = total ? Math.round(approved / total * 100) : 0;
+  $("#ring-pct").textContent = pct + "%";
+  $("#ring-fg").style.strokeDashoffset = String(326.7 * (1 - pct / 100));
+  $("#mgr-dash-kpis").innerHTML = `
+    <div class="kpi"><div class="n">${total}</div><div class="l">مهام اليوم</div></div>
+    <div class="kpi"><div class="n">${approved}</div><div class="l">معتمدة</div></div>
+    <div class="kpi"><div class="n">${submitted}</div><div class="l">بانتظار المراجعة</div></div>
+    <div class="kpi"><div class="n">${returned}</div><div class="l">مُرجعة</div></div>`;
+  const sorted = [...per].sort((a,b) => (b.total ? b.approved/b.total : 0) - (a.total ? a.approved/a.total : 0));
+  $("#mgr-ranking").innerHTML = sorted.map((p,i) =>
+    `<div class="task"><div class="t">${i+1}. ${esc(p.emp.name)} — ${ROLE_LABEL[p.emp.role]}</div>
+     <div class="m">${p.approved} من ${p.total} مهام • ${p.total ? Math.round(p.approved/p.total*100) : 0}%</div>
+     <div class="progress" style="margin-top:8px"><i style="width:${p.total ? p.approved/p.total*100 : 0}%"></i></div></div>`).join("")
+    || `<div class="note">لا يوجد موظفون بعد.</div>`;
+  $("#mgr-remaining").innerHTML = per.map(p =>
+    p.remaining.length ? `<div class="task"><div class="t">${esc(p.emp.name)}</div>
+      <div class="m">${p.remaining.map(t => esc(t.title)).join(" • ")}</div></div>` : ""
+  ).join("") || `<div class="note">لا توجد مهام متبقية اليوم 🎉</div>`;
+  await renderReviewQueue();
+}
+
+async function renderReviewQueue(){
+  const checks = (await db.all("daily_checks", { status: "submitted" }))
+    .sort((a,b) => (a.submitted_at || "").localeCompare(b.submitted_at || ""));
+  const emps = await getEmployees();
+  const emap = Object.fromEntries(emps.map(e => [e.id, e]));
+  const allTasks = await db.all("tasks");
+  const tmap = Object.fromEntries(allTasks.map(t => [t.id, t]));
+  const box = $("#mgr-review");
+  if(!checks.length){ box.innerHTML = `<div class="note">لا توجد مهام بانتظار المراجعة.</div>`; return; }
+  box.innerHTML = checks.map(c => {
+    const t = tmap[c.task_id];
+    return `<div class="task">
+      <div class="t">${esc(emap[c.employee_id]?.name || "?")} — ${esc(t?.title || "مهمة")}</div>
+      <div class="m">${fmtDate(c.check_date)} • أُرسلت ${c.submitted_at ? new Date(c.submitted_at).toLocaleString("ar-EG") : ""}</div>
+      ${c.photo_url ? `<img class="photo" src="${c.photo_url}" alt="صورة الإثبات">` : ""}
+      <div class="acts" style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center">
+        <label style="margin:0">الجودة من 5
+          <select id="q-${c.id}" style="width:70px;display:inline-block">
+            <option value="5">5</option><option value="4">4</option><option value="3">3</option>
+            <option value="2">2</option><option value="1">1</option>
+          </select>
+        </label>
+        <input id="n-${c.id}" placeholder="ملاحظة (اختياري)" style="flex:1;min-width:140px">
+        <button class="btn small" data-review="approved" data-id="${c.id}">اعتماد ✓</button>
+        <button class="btn danger small" data-review="returned" data-id="${c.id}">إرجاع</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+document.addEventListener("click", async e => {
+  const btn = e.target.closest("[data-review]");
+  if(!btn) return;
+  const id = btn.dataset.id;
+  const verdict = btn.dataset.review;
+  const note = ($("#n-" + id)?.value || "").trim();
+  const q = Number($("#q-" + id)?.value || 5);
+  btn.disabled = true;
+  await db.update("daily_checks", id, {
+    status: verdict,
+    manager_note: note || null,
+    quality_rating: verdict === "approved" ? q : null,
+    reviewed_at: new Date().toISOString()
+  });
+  await renderCurrent();
+});
+
+// ============================== MANAGER: ASSIGN =============================
+async function renderAssign(){
+  const emps = await getEmployees();
+  $("#task-emp").innerHTML = emps.filter(e => e.role !== "manager")
+    .map(e => `<option value="${e.id}">${esc(e.name)} — ${ROLE_LABEL[e.role]}</option>`).join("");
+  $("#task-date").value = todayStr();
+  const tasks = (await db.all("tasks")).sort((a,b) => (b.created_at || "").localeCompare(a.created_at || "")).slice(0, 30);
+  const emap = Object.fromEntries(emps.map(e => [e.id, e]));
+  $("#mgr-tasks-list").innerHTML = tasks.length ? tasks.map(t =>
+    `<div class="task"><div class="t">${esc(t.title)} ${t.is_recurring ? '<span class="badge b-info">يومية متكررة</span>' : ""}</div>
+     <div class="m">${esc(emap[t.employee_id]?.name || "?")} • ${t.is_recurring ? "كل يوم" : fmtDate(t.due_date) + (t.due_time ? " • " + t.due_time : "")}
+     • ${t.priority === "high" ? "مهمة" : t.priority === "low" ? "عادية" : "متوسطة"}${t.requires_photo ? " • صورة إثبات" : ""}</div>
+     <div class="acts"><button class="btn danger small" data-del-task="${t.id}">حذف</button></div></div>`).join("")
+    : `<div class="note">لم توزع أي مهام بعد.</div>`;
+}
+document.addEventListener("click", async e => {
+  const b = e.target.closest("[data-del-task]");
+  if(!b) return;
+  if(!confirm("حذف هذه المهمة نهائياً؟")) return;
+  await db.remove("tasks", b.dataset.delTask);
+  await renderCurrent();
+});
+$("#form-task").addEventListener("submit", async e => {
+  e.preventDefault();
+  const recurring = $("#task-recurring").checked;
+  await db.insert("tasks", {
+    employee_id: $("#task-emp").value,
+    title: $("#task-title").value.trim(),
+    details: $("#task-details").value.trim() || null,
+    due_date: recurring ? null : $("#task-date").value,
+    due_time: $("#task-time").value || null,
+    priority: $("#task-prio").value,
+    requires_photo: $("#task-photo").checked,
+    is_recurring: recurring,
+    created_by: currentUser.id
+  });
+  e.target.reset();
+  $("#task-date").value = todayStr();
+  await renderAssign();
+  alert("تم توزيع المهمة.");
+});
+
+// ============================== SHIFTS ======================================
+async function ensureWeekShifts(ws){
+  const emps = await getEmployees();
+  const existing = await db.all("shifts");
+  const have = new Set(existing.map(s => s.employee_id + "|" + s.shift_date));
+  const leaves = await db.all("leaves");
+  const leaveSet = new Set(leaves.map(l => l.employee_id + "|" + l.leave_date));
+  for(const emp of emps){
+    for(let i = 0; i < 7; i++){
+      const d = addDays(ws, i);
+      const key = emp.id + "|" + d;
+      if(have.has(key)) continue;
+      const dn = DAY_NAMES[new Date(d + "T00:00:00").getDay()];
+      const type = leaveSet.has(key) ? "leave" : (dn === emp.day_off ? "off" : "morning");
+      try { await db.insert("shifts", { employee_id: emp.id, shift_date: d, shift_type: type }); }
+      catch(err){ /* تجاهل التكرار */ }
+    }
+  }
+  return db.all("shifts");
+}
+async function renderShifts(){
+  const wsInput = $("#shifts-week");
+  if(!wsInput.value) wsInput.value = weekStart();
+  const ws = weekStart(wsInput.value);
+  const shifts = await ensureWeekShifts(ws);
+  const emps = await getEmployees();
+  let html = "<tr><th>الموظف</th>";
+  for(let i = 0; i < 7; i++){
+    const d = addDays(ws, i);
+    html += `<th>${DAY_NAMES[new Date(d+"T00:00:00").getDay()]}<br><small>${new Date(d+"T00:00:00").getDate()}/${new Date(d+"T00:00:00").getMonth()+1}</small></th>`;
+  }
+  html += "</tr>";
+  for(const emp of emps){
+    html += `<tr><td><b>${esc(emp.name)}</b><br><small>${ROLE_LABEL[emp.role]}</small></td>`;
+    for(let i = 0; i < 7; i++){
+      const d = addDays(ws, i);
+      const s = shifts.find(x => x.employee_id === emp.id && x.shift_date === d);
+      const type = s ? s.shift_type : "morning";
+      const cls = type === "off" ? "b-gray" : type === "leave" ? "b-ret" : type === "evening" ? "b-med" : "b-done";
+      html += `<td class="shiftcell" data-shift-id="${s?.id || ""}" data-emp="${emp.id}" data-date="${d}" data-type="${type}">
+        <span class="badge ${cls}">${SHIFT_LABEL[type]}</span></td>`;
+    }
+    html += "</tr>";
+  }
+  $("#mgr-shifts-table").innerHTML = html;
+  const leaves = (await db.all("leaves")).sort((a,b) => b.leave_date.localeCompare(a.leave_date)).slice(0, 20);
+  const emap = Object.fromEntries(emps.map(e => [e.id, e]));
+  $("#leaves-list").innerHTML = leaves.length ? leaves.map(l =>
+    `<div class="task"><div class="t">${esc(emap[l.employee_id]?.name || "?")} — ${fmtDate(l.leave_date)}</div>
+     <div class="m">${esc(l.reason || "")}</div>
+     <div class="acts"><button class="btn danger small" data-del-leave="${l.id}">إلغاء الإجازة</button></div></div>`).join("")
+    : `<div class="note">لا توجد إجازات مسجلة.</div>`;
+  const le = $("#leave-emp");
+  le.innerHTML = emps.map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join("");
+}
+document.addEventListener("click", async e => {
+  const cell = e.target.closest(".shiftcell");
+  if(cell){
+    const type = cell.dataset.type;
+    if(type === "leave"){ alert("هذا اليوم إجازة مسجلة — ألغِ الإجازة من القائمة أدناه لتعديل الشيفت."); return; }
+    const next = type === "morning" ? "evening" : type === "evening" ? "off" : "morning";
+    const id = cell.dataset.shiftId;
+    if(id) await db.update("shifts", id, { shift_type: next });
+    else await db.upsert("shifts", { employee_id: cell.dataset.emp, shift_date: cell.dataset.date, shift_type: next }, ["employee_id","shift_date"]);
+    await renderShifts();
+    return;
+  }
+  const del = e.target.closest("[data-del-leave]");
+  if(del){
+    await db.remove("leaves", del.dataset.delLeave);
+    await renderShifts();
+  }
+});
+$("#shifts-week").addEventListener("change", renderShifts);
+$("#form-leave").addEventListener("submit", async e => {
+  e.preventDefault();
+  const empId = $("#leave-emp").value, date = $("#leave-date").value;
+  try { await db.upsert("leaves", { employee_id: empId, leave_date: date, reason: $("#leave-reason").value.trim() || null }, ["employee_id","leave_date"]); }
+  catch(err){ await db.insert("leaves", { employee_id: empId, leave_date: date, reason: $("#leave-reason").value.trim() || null }); }
+  // حدّث شيفت ذلك اليوم إلى إجازة إن وُجد
+  const rows = await db.all("shifts", { employee_id: empId, shift_date: date });
+  if(rows.length) await db.update("shifts", rows[0].id, { shift_type: "leave" });
+  e.target.reset();
+  await renderShifts();
+});
+
+// ============================== INVENTORY ===================================
+let activeSessionId = null;
+async function renderInventory(){
+  const sessions = (await db.all("inventory_sessions")).sort((a,b) => (b.created_at || "").localeCompare(a.created_at || ""));
+  const sel = $("#inv-session");
+  sel.innerHTML = sessions.map(s => `<option value="${s.id}" ${s.id === activeSessionId ? "selected" : ""}>${esc(s.title)} — ${s.session_date} ${s.status === "closed" ? "(مغلقة)" : ""}</option>`).join("");
+  if(!sessions.length){ $("#inv-table").innerHTML = ""; $("#inv-summary").innerHTML = `<div class="note">أنشئ جلسة جرد جديدة للبدء.</div>`; return; }
+  if(!activeSessionId || !sessions.find(s => s.id === activeSessionId)) activeSessionId = sessions[0].id;
+  sel.value = activeSessionId;
+  const lines = (await db.all("inventory_lines", { session_id: activeSessionId }))
+    .sort((a,b) => (a.created_at || "").localeCompare(b.created_at || ""));
+  const totExp = lines.reduce((s,l) => s + Number(l.expected_qty || 0), 0);
+  const totCnt = lines.reduce((s,l) => s + Number(l.counted_qty || 0), 0);
+  const diffs = lines.filter(l => Number(l.counted_qty) !== Number(l.expected_qty)).length;
+  $("#inv-summary").innerHTML = `
+    <div class="kpi"><div class="n">${lines.length}</div><div class="l">أصناف مجرودة</div></div>
+    <div class="kpi"><div class="n">${totExp}</div><div class="l">متوقع (النظام)</div></div>
+    <div class="kpi"><div class="n">${totCnt}</div><div class="l">معدود فعلياً</div></div>
+    <div class="kpi"><div class="n" style="color:${totCnt - totExp === 0 ? "var(--accent)" : "var(--danger)"}">${totCnt - totExp > 0 ? "+" : ""}${totCnt - totExp}</div><div class="l">إجمالي الفرق (${diffs} أصناف فيها فرق)</div></div>`;
+  $("#inv-table").innerHTML = lines.length ? `<tr><th>الباركود</th><th>الصنف</th><th>متوقع</th><th>معدود</th><th>الفرق</th><th></th></tr>` +
+    lines.map(l => {
+      const d = Number(l.counted_qty) - Number(l.expected_qty);
+      const cls = d > 0 ? "diff-pos" : d < 0 ? "diff-neg" : "diff-zero";
+      return `<tr><td dir="ltr">${esc(l.barcode)}</td><td>${esc(l.item_name || "—")}</td>
+        <td>${l.expected_qty}</td><td>${l.counted_qty}</td>
+        <td class="${cls}">${d > 0 ? "+" : ""}${d}</td>
+        <td><button class="btn danger small" data-del-line="${l.id}">حذف</button></td></tr>`;
+    }).join("") : `<tr><td colspan="6" style="color:var(--muted)">لا توجد سطور بعد — امسح أول باركود.</td></tr>`;
+  setTimeout(() => $("#inv-barcode")?.focus(), 50);
+}
+$("#btn-new-session").addEventListener("click", async () => {
+  const s = await db.insert("inventory_sessions", {
+    title: "جرد " + fmtDate(todayStr()), session_date: todayStr(), created_by: currentUser.id, status: "open"
+  });
+  activeSessionId = s.id;
+  await renderInventory();
+});
+$("#inv-session").addEventListener("change", e => { activeSessionId = e.target.value; renderInventory(); });
+$("#form-inv-line").addEventListener("submit", async e => {
+  e.preventDefault();
+  if(!activeSessionId){ alert("أنشئ جلسة جرد أولاً."); return; }
+  const barcode = $("#inv-barcode").value.trim();
+  const name = $("#inv-name").value.trim() || null;
+  const exp = Number($("#inv-expected").value || 0);
+  const cnt = Number($("#inv-counted").value || 0);
+  const existing = (await db.all("inventory_lines", { session_id: activeSessionId, barcode }))[0];
+  if(existing){
+    await db.update("inventory_lines", existing.id, {
+      counted_qty: Number(existing.counted_qty) + cnt,
+      expected_qty: exp > 0 ? exp : existing.expected_qty,
+      item_name: name || existing.item_name
+    });
+  } else {
+    await db.insert("inventory_lines", { session_id: activeSessionId, barcode, item_name: name, expected_qty: exp, counted_qty: cnt });
+  }
+  e.target.reset();
+  $("#inv-expected").value = 0; $("#inv-counted").value = 0;
+  await renderInventory();
+});
+document.addEventListener("click", async e => {
+  const del = e.target.closest("[data-del-line]");
+  if(del){ await db.remove("inventory_lines", del.dataset.delLine); await renderInventory(); }
+});
+$("#btn-inv-csv").addEventListener("click", async () => {
+  if(!activeSessionId) return;
+  const lines = await db.all("inventory_lines", { session_id: activeSessionId });
+  downloadCSV("inventory-" + todayStr() + ".csv", [
+    ["الباركود","الصنف","الكمية المتوقعة","الكمية المعدودة","الفرق"],
+    ...lines.map(l => [l.barcode, l.item_name || "", l.expected_qty, l.counted_qty, Number(l.counted_qty) - Number(l.expected_qty)])
+  ]);
+});
+$("#btn-inv-close").addEventListener("click", async () => {
+  if(!activeSessionId) return;
+  if(!confirm("إغلاق جلسة الجرد؟")) return;
+  await db.update("inventory_sessions", activeSessionId, { status: "closed" });
+  await renderInventory();
+});
+
+// ============================== SALES =======================================
+async function renderSales(){
+  const mInput = $("#sales-month");
+  if(!mInput.value) mInput.value = monthKey();
+  const month = mInput.value;
+  const target = Number(await db.setting("target_" + month, month === "2026-11" ? NOV_2026_REF.target : "")) || 0;
+  $("#sales-target").value = target || "";
+  const rows = (await db.all("sales_days")).filter(s => (s.sale_date || "").startsWith(month));
+  const actual = rows.reduce((s,x) => s + Number(x.net_amount || 0), 0);
+  const inv = rows.reduce((s,x) => s + Number(x.invoices || 0), 0);
+  const units = rows.reduce((s,x) => s + Number(x.units || 0), 0);
+  const upt = inv ? (units / inv) : null;
+  const pct = target ? Math.round(actual / target * 100) : 0;
+  $("#sales-kpis").innerHTML = `
+    <div class="kpi"><div class="n">${fmtMoney(target)}</div><div class="l">هدف الشهر (جنيه)</div></div>
+    <div class="kpi"><div class="n">${fmtMoney(actual)}</div><div class="l">الفعلي حتى الآن</div></div>
+    <div class="kpi"><div class="n">${target ? pct + "%" : "—"}</div><div class="l">نسبة تحقيق الهدف</div></div>
+    <div class="kpi"><div class="n">${upt ? upt.toFixed(2) : "—"}</div><div class="l">UPT (متوسط الشركة 1.84)</div></div>`;
+  $("#sales-bar").style.width = Math.min(100, pct) + "%";
+  $("#sales-note").textContent = target
+    ? (actual >= target ? "تم تحقيق هدف الشهر 🎉" : "المتبقي لتحقيق الهدف: " + fmtMoney(target - actual) + " جنيه")
+    : "حدد هدف الشهر من الحقل أعلاه ليظهر التقدم.";
+  const emps = await getEmployees();
+  const emap = Object.fromEntries(emps.map(e => [e.id, e]));
+  $("#sales-table").innerHTML = rows.length
+    ? `<tr><th>التاريخ</th><th>الموظف</th><th>الصافي</th><th>فواتير</th><th>قطع</th><th></th></tr>` +
+      rows.sort((a,b) => b.sale_date.localeCompare(a.sale_date)).map(r =>
+        `<tr><td>${fmtDate(r.sale_date)}</td><td>${esc(emap[r.employee_id]?.name || "الفرع")}</td>
+         <td>${fmtMoney(r.net_amount)}</td><td>${r.invoices ?? "—"}</td><td>${r.units ?? "—"}</td>
+         <td><button class="btn danger small" data-del-sale="${r.id}">حذف</button></td></tr>`).join("")
+    : `<tr><td colspan="6" style="color:var(--muted)">لا توجد مبيعات مسجلة لهذا الشهر بعد.</td></tr>`;
+  $("#sale-emp").innerHTML = `<option value="">— الفرع كله —</option>` +
+    emps.map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join("");
+  $("#sale-date").value = todayStr();
+}
+$("#sales-month").addEventListener("change", renderSales);
+$("#sales-target").addEventListener("change", async e => {
+  const month = $("#sales-month").value;
+  await db.setSetting("target_" + month, e.target.value || "0");
+  await renderSales();
+});
+$("#form-sale").addEventListener("submit", async e => {
+  e.preventDefault();
+  await db.insert("sales_days", {
+    sale_date: $("#sale-date").value,
+    employee_id: $("#sale-emp").value || null,
+    net_amount: Number($("#sale-net").value || 0),
+    invoices: $("#sale-invoices").value ? Number($("#sale-invoices").value) : null,
+    units: $("#sale-units").value ? Number($("#sale-units").value) : null
+  });
+  e.target.reset();
+  $("#sale-date").value = todayStr();
+  await renderSales();
+});
+document.addEventListener("click", async e => {
+  const del = e.target.closest("[data-del-sale]");
+  if(del){ await db.remove("sales_days", del.dataset.delSale); await renderSales(); }
+});
+
+// ============================== TEAM ========================================
+async function renderTeam(){
+  const emps = await getEmployees();
+  $("#team-list").innerHTML = emps.map(emp => `
+    <div class="task">
+      <div class="t">${esc(emp.name)} <span class="badge b-info">${ROLE_LABEL[emp.role]}</span></div>
+      <div class="m">الرقم الإداري: <span dir="ltr">${esc(emp.admin_no)}</span> • أجازة أسبوعية: ${esc(emp.day_off)}
+      • ${emp.password_hash ? "كلمة المرور: مُعيّنة" : "كلمة المرور: لم تُعيّن بعد"}</div>
+      <div class="row" style="margin-top:10px">
+        <div><label>الاسم</label><input data-team-name="${emp.id}" value="${esc(emp.name)}"></div>
+        <div><label>المنصب</label>
+          <select data-team-role="${emp.id}" ${emp.role === "manager" ? "disabled" : ""}>
+            ${Object.keys(ROLE_LABEL).map(r => `<option value="${r}" ${r === emp.role ? "selected" : ""}>${ROLE_LABEL[r]}</option>`).join("")}
+          </select>
+        </div>
+        <div><label>اليوم الأسبوعي للأجازة</label>
+          <select data-team-dayoff="${emp.id}">
+            ${DAY_NAMES.map(d => `<option ${d === emp.day_off ? "selected" : ""}>${d}</option>`).join("")}
+          </select>
+        </div>
+      </div>
+      <div class="acts">
+        <button class="btn small" data-team-save="${emp.id}">حفظ التعديلات</button>
+        ${emp.id !== currentUser.id ? `<button class="btn ghost small" data-team-reset="${emp.id}">إعادة تعيين كلمة المرور</button>` : ""}
+      </div>
+    </div>`).join("");
+}
+document.addEventListener("click", async e => {
+  const save = e.target.closest("[data-team-save]");
+  if(save){
+    const id = save.dataset.teamSave;
+    const name = document.querySelector(`[data-team-name="${id}"]`).value.trim();
+    const roleEl = document.querySelector(`[data-team-role="${id}"]`);
+    const dayOff = document.querySelector(`[data-team-dayoff="${id}"]`).value;
+    await db.update("employees", id, { name, role: roleEl ? roleEl.value : undefined, day_off: dayOff });
+    alert("تم الحفظ.");
+    await renderTeam();
+    return;
+  }
+  const reset = e.target.closest("[data-team-reset]");
+  if(reset){
+    if(!confirm("سيختار الموظف كلمة مرور جديدة عند دخوله التالي. متابعة؟")) return;
+    await db.update("employees", reset.dataset.teamReset, { password_hash: null });
+    alert("تمت إعادة التعيين.");
+    await renderTeam();
+  }
+});
+
+// ============================== REPORTS =====================================
+async function renderReports(){
+  const fromEl = $("#rep-from"), toEl = $("#rep-to");
+  if(!fromEl.value){ fromEl.value = monthKey() + "-01"; }
+  if(!toEl.value){ toEl.value = todayStr(); }
+  const from = fromEl.value, to = toEl.value;
+  const emps = (await getEmployees()).filter(e => e.role !== "manager");
+  let html = `<tr><th>الموظف</th><th>مهام متوقعة</th><th>معتمدة</th><th>نسبة الإنجاز</th><th>متوسط الجودة</th><th>مبيعات الفترة</th></tr>`;
+  const rows = [];
+  for(const emp of emps){
+    const st = await empStats(emp, from, to);
+    const sales = (await db.all("sales_days", { employee_id: emp.id }))
+      .filter(s => s.sale_date >= from && s.sale_date <= to)
+      .reduce((s,x) => s + Number(x.net_amount || 0), 0);
+    const pct = st.expected ? Math.round(st.approved / st.expected * 100) : 0;
+    rows.push([emp.name, st.expected, st.approved, pct + "%", st.avgQ ? st.avgQ.toFixed(1) + " / 5" : "—", fmtMoney(sales)]);
+    html += `<tr><td>${esc(emp.name)}</td><td>${st.expected}</td><td>${st.approved}</td>
+      <td>${pct}%</td><td>${st.avgQ ? st.avgQ.toFixed(1) + " / 5" : "—"}</td><td>${fmtMoney(sales)}</td></tr>`;
+  }
+  $("#rep-table").innerHTML = html;
+  $("#btn-rep-csv").onclick = () => downloadCSV(`report-${from}_to_${to}.csv`,
+    [["الموظف","مهام متوقعة","معتمدة","نسبة الإنجاز","متوسط الجودة","مبيعات الفترة (جنيه)"], ...rows]);
+}
+$("#rep-from").addEventListener("change", renderReports);
+$("#rep-to").addEventListener("change", renderReports);
+
+// ============================== LOGIN EVENTS ================================
+$("#form-login").addEventListener("submit", async e => {
+  e.preventDefault();
+  const adminNo = $("#login-admin").value.trim();
+  const pw = $("#login-pass").value;
+  const msg = $("#login-msg");
+  showMsg(msg, "", "note");
+  let rows;
+  try { rows = await db.all("employees", { admin_no: adminNo }); }
+  catch(err){ showMsg(msg, "تعذر الوصول لقاعدة البيانات: " + err.message, "err"); return; }
+  const emp = rows[0];
+  if(!emp){ showMsg(msg, "الرقم الإداري غير موجود. تأكد من الرقم وحاول مجدداً.", "err"); return; }
+  if(!emp.password_hash){
+    pendingFirstLogin = emp;
+    $("#form-login").classList.add("hidden");
+    $("#form-setpass").classList.remove("hidden");
+    return;
+  }
+  const hash = await hashPassword(adminNo, pw);
+  if(hash !== emp.password_hash){ showMsg(msg, "كلمة المرور غير صحيحة.", "err"); return; }
+  setSession(emp);
+});
+$("#form-setpass").addEventListener("submit", async e => {
+  e.preventDefault();
+  const p1 = $("#setpass-1").value, p2 = $("#setpass-2").value;
+  if(p1 !== p2){ alert("كلمتا المرور غير متطابقتين."); return; }
+  if(p1.length < 4){ alert("كلمة المرور قصيرة جداً (4 أحرف على الأقل)."); return; }
+  const hash = await hashPassword(pendingFirstLogin.admin_no, p1);
+  await db.update("employees", pendingFirstLogin.id, { password_hash: hash });
+  const emp = { ...pendingFirstLogin, password_hash: hash };
+  pendingFirstLogin = null;
+  $("#form-setpass").classList.add("hidden");
+  $("#form-login").classList.remove("hidden");
+  e.target.reset();
+  setSession(emp);
+});
+$("#btn-setpass-cancel").addEventListener("click", () => {
+  pendingFirstLogin = null;
+  $("#form-setpass").classList.add("hidden");
+  $("#form-login").classList.remove("hidden");
+});
+$("#btn-logout").addEventListener("click", doLogout);
+
+// ============================== INIT ========================================
+bindTabs("emp-tabs", renderCurrent);
+bindTabs("mgr-tabs", renderCurrent);
+
+async function init(){
+  if(!SUPABASE_URL || !SUPABASE_ANON_KEY){
+    showView("view-setup");
+    return;
+  }
+  try{
+    sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+    MODE = "supabase";
+    await sb.from("employees").select("id", { count: "exact", head: true });
+    await ensureSeed();
+    if(await restoreSession()) return;
+    showView("view-login");
+  }catch(err){
+    MODE = "setup";
+    showView("view-setup");
+    const card = $("#view-setup .card");
+    const warn = document.createElement("div");
+    warn.className = "err";
+    warn.textContent = "تعذر الاتصال بـ Supabase — تأكد من تنفيذ schema.sql وصحة المفاتيح في app.js. التفاصيل: " + (err.message || err);
+    card.prepend(warn);
+  }
+}
+$("#btn-demo").addEventListener("click", async () => {
+  MODE = "local";
+  await ensureSeed();
+  if(await restoreSession()) return;
+  showView("view-login");
+  showMsg($("#login-msg"), "وضع المعاينة: البيانات تُحفظ في هذا المتصفح فقط.", "note");
+});
+
+init();

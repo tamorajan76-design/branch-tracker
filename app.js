@@ -15,9 +15,6 @@ const DAY_NAMES = ["الأحد","الاثنين","الثلاثاء","الأرب�
 const SHIFT_LABEL = { morning:"صباحي", evening:"مسائي", off:"أجازة", leave:"إجازة" };
 const SHIFT_TIME  = { morning:"09:00–18:00", evening:"13:00–22:00" };
 
-// نوفمبر 2026 — أرقام حقيقية من تقرير المبيعات (مرجع فقط، لا تُحسب ضمن أيام الإدخال)
-const NOV_2026_REF = { target: 1500000, actual: 1163802, upt: 1.63, companyUpt: 1.84 };
-
 // بيانات الفريق الحقيقية (تُزرع في قاعدة البيانات عند أول تشغيل إن كانت فارغة)
 const SEED_EMPLOYEES = [
   { admin_no:"30710", name:"Tamer Amin",     role:"manager",   day_off:"الأربعاء" },
@@ -170,13 +167,20 @@ const db = {
 const $  = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const todayStr = (d) => { const x = d ? new Date(d) : new Date(); return x.toISOString().slice(0,10); };
-const fmtDate = s => { if(!s) return "—"; const d = new Date(s + "T00:00:00"); return DAY_NAMES[d.getDay()] + " " + d.getDate() + "/" + (d.getMonth()+1); };
+// تواريخ آمنة للمنطقة الزمنية: كل الحسابات على UTC.
+// (النسخة السابقة كانت تخلط التوقيت المحلي مع toISOString() فكانت addDays تعيد نفس اليوم
+//  في توقيت القاهرة UTC+2 — فتتجمد حلقات التقارير ويبدأ الأسبوع من الجمعة بدل السبت)
+const parseDay = s => { const [y,m,d] = String(s).split("-").map(Number); return new Date(Date.UTC(y, (m || 1) - 1, d || 1)); };
+const dayStr = x => x.toISOString().slice(0,10);
+const todayStr = (d) => { if(d) return dayStr(parseDay(d)); const n = new Date(); return n.getFullYear() + "-" + String(n.getMonth()+1).padStart(2,"0") + "-" + String(n.getDate()).padStart(2,"0"); };
+const fmtDate = s => { if(!s) return "—"; const d = parseDay(s); return DAY_NAMES[d.getUTCDay()] + " " + d.getUTCDate() + "/" + (d.getUTCMonth()+1); };
 const fmtMoney = n => Number(n || 0).toLocaleString("en-US");
 const monthKey = d => (d || todayStr()).slice(0,7);
+const MONTH_NAMES_AR = ["يناير","فبراير","مارس","أبريل","مايو","يونيو","يوليو","أغسطس","سبتمبر","أكتوبر","نوفمبر","ديسمبر"];
+const fmtMonth = mk => { const [y,m] = String(mk).split("-"); return (MONTH_NAMES_AR[Number(m)-1] || "") + " " + y; };
 // أسابيع الملف من السبت إلى الجمعة — بداية الأسبوع = السبت
-const weekStart = d => { const x = new Date((d || todayStr()) + "T00:00:00"); x.setDate(x.getDate() - ((x.getDay() + 1) % 7)); return x.toISOString().slice(0,10); };
-const addDays = (s, n) => { const x = new Date(s + "T00:00:00"); x.setDate(x.getDate() + n); return x.toISOString().slice(0,10); };
+const weekStart = d => { const x = parseDay(d || todayStr()); x.setUTCDate(x.getUTCDate() - ((x.getUTCDay() + 1) % 7)); return dayStr(x); };
+const addDays = (s, n) => { const x = parseDay(s); x.setUTCDate(x.getUTCDate() + n); return dayStr(x); };
 
 async function sha256hex(str){
   try{
@@ -268,8 +272,7 @@ async function ensureSeed(){
       catch(err){ await db.insert("employees", { ...e, password_hash: null }); }
     }
   }
-  const t = await db.setting("target_2026-11", null);
-  if(t === null) await db.setSetting("target_2026-11", String(NOV_2026_REF.target));
+  // ملاحظة: لا يُزرع أي تارجت افتراضي — التارجت يضيفه المدير ويعدّله ويمسحه بنفسه من الصفحة.
 }
 
 // ============================== TABS ========================================
@@ -322,8 +325,9 @@ async function empStats(emp, from, to){
   let workDays = 0;
   const leaves = await db.all("leaves", { employee_id: emp.id });
   const leaveSet = new Set(leaves.map(l => l.leave_date));
-  for(let d = from; d <= to; d = addDays(d, 1)){
-    const dn = DAY_NAMES[new Date(d + "T00:00:00").getDay()];
+  // حارس: حد أقصى 366 يوماً حتى لا تتجمد الصفحة لو جاءت فترة غير صالحة
+  for(let d = from, guard = 0; d <= to && guard <= 366; d = addDays(d, 1), guard++){
+    const dn = DAY_NAMES[parseDay(d).getUTCDay()];
     if(dn !== emp.day_off && !leaveSet.has(d)) workDays++;
   }
   const expected = oneOff + recurring * workDays;
@@ -405,8 +409,9 @@ async function renderEmpSchedule(){
   let html = "<tr><th>اليوم</th><th>الشيفت</th><th>الوقت</th></tr>";
   for(let i = 0; i < 7; i++){
     const d = addDays(ws, i);
-    const dn = DAY_NAMES[new Date(d + "T00:00:00").getDay()];
-    const dayCell = `${dn} ${new Date(d+"T00:00:00").getDate()}/${new Date(d+"T00:00:00").getMonth()+1}`;
+    const pd = parseDay(d);
+    const dn = DAY_NAMES[pd.getUTCDay()];
+    const dayCell = `${dn} ${pd.getUTCDate()}/${pd.getUTCMonth()+1}`;
     const f = fileShift(currentUser.admin_no, d);
     if(f){
       html += `<tr><td>${dayCell}</td><td>${fileShiftBadge(f)}</td><td>من ملف الخطة</td></tr>`;
@@ -545,6 +550,7 @@ async function renderReviewQueue(){
         <input id="n-${c.id}" placeholder="ملاحظة (اختياري)" style="flex:1;min-width:140px">
         <button class="btn small" data-review="approved" data-id="${c.id}">اعتماد ✓</button>
         <button class="btn danger small" data-review="returned" data-id="${c.id}">إرجاع</button>
+        <button class="btn ghost small" data-del-check="${c.id}">حذف التنفيذ</button>
       </div>
     </div>`;
   }).join("");
@@ -564,6 +570,14 @@ document.addEventListener("click", async e => {
     quality_rating: verdict === "approved" ? q : null,
     reviewed_at: new Date().toISOString()
   });
+  await renderCurrent();
+});
+document.addEventListener("click", async e => {
+  const del = e.target.closest("[data-del-check]");
+  if(!del) return;
+  if(!currentUser || currentUser.role !== "manager") return;
+  if(!confirm("حذف هذا التنفيذ نهائياً؟ ستعود المهمة إلى «لم تُنفذ بعد».")) return;
+  await db.remove("daily_checks", del.dataset.delCheck);
   await renderCurrent();
 });
 
@@ -650,19 +664,19 @@ $("#btn-task-cancel").addEventListener("click", () => {
 });
 
 // ============================== SHIFTS ======================================
-async function ensureWeekShifts(ws){
+async function ensureRangeShifts(from, to){
   const emps = await getEmployees();
   const existing = await db.all("shifts");
   const have = new Set(existing.map(s => s.employee_id + "|" + s.shift_date));
   const leaves = await db.all("leaves");
   const leaveSet = new Set(leaves.map(l => l.employee_id + "|" + l.leave_date));
   for(const emp of emps){
-    for(let i = 0; i < 7; i++){
-      const d = addDays(ws, i);
+    // حارس: حد أقصى 62 يوماً في الفترة
+    for(let d = from, guard = 0; d <= to && guard < 62; d = addDays(d, 1), guard++){
       const key = emp.id + "|" + d;
       if(have.has(key)) continue;
       if(fileShift(emp.admin_no, d)) continue; // أيام الملف تعرض نصها مباشرة ولا تُنشأ لها صفوف
-      const dn = DAY_NAMES[new Date(d + "T00:00:00").getDay()];
+      const dn = DAY_NAMES[parseDay(d).getUTCDay()];
       const type = leaveSet.has(key) ? "leave" : (dn === emp.day_off ? "off" : "morning");
       try { await db.insert("shifts", { employee_id: emp.id, shift_date: d, shift_type: type }); }
       catch(err){ /* تجاهل التكرار */ }
@@ -670,22 +684,35 @@ async function ensureWeekShifts(ws){
   }
   return db.all("shifts");
 }
+// توافق: جدول الموظف يعرض أسبوعاً واحداً (السبت–الجمعة)
+async function ensureWeekShifts(ws){ return ensureRangeShifts(ws, addDays(ws, 6)); }
+let shiftsFrom = null, shiftsTo = null; // الفترة المعروضة (افتراضياً: الأسبوع الحالي من السبت إلى الجمعة)
+function currentWeekRange(){
+  const ws = weekStart();
+  return { from: ws, to: addDays(ws, 6) };
+}
 async function renderShifts(){
-  const wsInput = $("#shifts-week");
-  if(!wsInput.value) wsInput.value = weekStart();
-  const ws = weekStart(wsInput.value);
-  const shifts = await ensureWeekShifts(ws);
+  if(!shiftsFrom || !shiftsTo){ const r = currentWeekRange(); shiftsFrom = r.from; shiftsTo = r.to; }
+  let from = shiftsFrom, to = shiftsTo;
+  if(from > to){ const t = from; from = to; to = t; shiftsFrom = from; shiftsTo = to; }
+  // حد أقصى 31 يوماً في العرض
+  const days = [];
+  for(let d = from; d <= to && days.length < 31; d = addDays(d, 1)) days.push(d);
+  const capped = addDays(from, 31) <= to;
+  const shifts = await ensureRangeShifts(from, days[days.length - 1]);
+  $("#shifts-from").value = from;
+  $("#shifts-to").value = to;
   const emps = await getEmployees();
   let html = "<tr><th>الموظف</th>";
-  for(let i = 0; i < 7; i++){
-    const d = addDays(ws, i);
-    html += `<th>${DAY_NAMES[new Date(d+"T00:00:00").getDay()]}<br><small>${new Date(d+"T00:00:00").getDate()}/${new Date(d+"T00:00:00").getMonth()+1}</small></th>`;
+  for(const d of days){
+    const pd = parseDay(d);
+    html += `<th>${DAY_NAMES[pd.getUTCDay()]}<br><small>${pd.getUTCDate()}/${pd.getUTCMonth()+1}</small></th>`;
   }
   html += "</tr>";
+  if(capped) html += `<tr><td colspan="${days.length + 1}" style="color:var(--muted)">الفترة المختارة طويلة — يُعرض أول 31 يوماً فقط.</td></tr>`;
   for(const emp of emps){
     html += `<tr><td><b>${esc(emp.name)}</b><br><small>${ROLE_LABEL[emp.role]}</small></td>`;
-    for(let i = 0; i < 7; i++){
-      const d = addDays(ws, i);
+    for(const d of days){
       const f = fileShift(emp.admin_no, d);
       if(f){
         html += `<td class="shiftcell" data-file="1" data-emp="${emp.id}" data-date="${d}">${fileShiftBadge(f)}</td>`;
@@ -750,7 +777,33 @@ document.addEventListener("click", async e => {
     await renderShifts();
   }
 });
-$("#shifts-week").addEventListener("change", renderShifts);
+$("#shifts-from").addEventListener("change", e => {
+  if(e.target.value){ shiftsFrom = e.target.value; if(shiftsTo && shiftsFrom > shiftsTo) shiftsTo = shiftsFrom; }
+  renderShifts();
+});
+$("#shifts-to").addEventListener("change", e => {
+  if(e.target.value){ shiftsTo = e.target.value; if(shiftsFrom && shiftsTo < shiftsFrom) shiftsFrom = shiftsTo; }
+  renderShifts();
+});
+$("#shifts-prev").addEventListener("click", () => { shiftsFrom = addDays(shiftsFrom, -7); shiftsTo = addDays(shiftsTo, -7); renderShifts(); });
+$("#shifts-next").addEventListener("click", () => { shiftsFrom = addDays(shiftsFrom, 7); shiftsTo = addDays(shiftsTo, 7); renderShifts(); });
+$("#shifts-current").addEventListener("click", () => { const r = currentWeekRange(); shiftsFrom = r.from; shiftsTo = r.to; renderShifts(); });
+// ضغطتان على خانة شيفت يدوية تعيدها للوضع الافتراضي (حذف التعديل اليدوي) — للمدير فقط
+document.addEventListener("dblclick", async e => {
+  const cell = e.target.closest(".shiftcell");
+  if(!cell) return;
+  if(!currentUser || currentUser.role !== "manager") return;
+  if(cell.dataset.file) return; // شيفتات الملف لا تُعدَّل
+  if(cell.dataset.type === "leave") return; // الإجازة تُلغى من قائمة الإجازات
+  const emps = await getEmployees();
+  const emp = emps.find(x => x.id === cell.dataset.emp);
+  const dn = emp ? DAY_NAMES[parseDay(cell.dataset.date).getUTCDay()] : null;
+  const def = emp && dn === emp.day_off ? "off" : "morning";
+  const id = cell.dataset.shiftId;
+  if(id) await db.update("shifts", id, { shift_type: def });
+  else await db.upsert("shifts", { employee_id: cell.dataset.emp, shift_date: cell.dataset.date, shift_type: def }, ["employee_id","shift_date"]);
+  await renderShifts();
+});
 let editingLeaveId = null; // تعديل إجازة (المدير فقط) — null يعني تسجيل جديد
 let editingLeaveOrig = null; // {employee_id, leave_date} قبل التعديل — لإعادة شيفت اليوم القديم
 function resetLeaveForm(){
@@ -773,7 +826,7 @@ $("#form-leave").addEventListener("submit", async e => {
         if(oldRows.length && oldRows[0].shift_type === "leave"){
           const emps = await getEmployees();
           const emp = emps.find(x => x.id === editingLeaveOrig.employee_id);
-          const dn = DAY_NAMES[new Date(editingLeaveOrig.leave_date + "T00:00:00").getDay()];
+          const dn = DAY_NAMES[parseDay(editingLeaveOrig.leave_date).getUTCDay()];
           await db.update("shifts", oldRows[0].id, { shift_type: emp && dn === emp.day_off ? "off" : "morning" });
         }
       }
@@ -800,7 +853,7 @@ async function renderSales(){
   const mInput = $("#sales-month");
   if(!mInput.value) mInput.value = monthKey();
   const month = mInput.value;
-  const target = Number(await db.setting("target_" + month, month === "2026-11" ? NOV_2026_REF.target : "")) || 0;
+  const target = Number(await db.setting("target_" + month, "")) || 0;
   $("#sales-target").value = target || "";
   const rows = (await db.all("sales_days")).filter(s => (s.sale_date || "").startsWith(month));
   const actual = rows.reduce((s,x) => s + Number(x.net_amount || 0), 0);
@@ -819,15 +872,17 @@ async function renderSales(){
     : "حدد هدف الشهر من الحقل أعلاه ليظهر التقدم.";
   const emps = await getEmployees();
   const emap = Object.fromEntries(emps.map(e => [e.id, e]));
+  // عمود الإجراءات أولاً (أقصى اليمين) حتى تظهر أزرار التعديل/الحذف على الموبايل بدون تمرير أفقي
   $("#sales-table").innerHTML = rows.length
-    ? `<tr><th>التاريخ</th><th>الموظف</th><th>الصافي</th><th>فواتير</th><th>قطع</th><th>ملاحظة</th><th></th></tr>` +
+    ? `<tr><th></th><th>التاريخ</th><th>الموظف</th><th>الصافي</th><th>فواتير</th><th>قطع</th><th>ملاحظة</th></tr>` +
       rows.sort((a,b) => b.sale_date.localeCompare(a.sale_date)).map(r =>
-        `<tr><td>${fmtDate(r.sale_date)}</td><td>${esc(emap[r.employee_id]?.name || "الفرع")}</td>
+        `<tr><td style="white-space:nowrap"><button class="btn small" data-edit-sale="${r.id}">تعديل</button>
+         <button class="btn danger small" data-del-sale="${r.id}">حذف</button></td>
+         <td>${fmtDate(r.sale_date)}</td><td>${esc(emap[r.employee_id]?.name || "الفرع")}</td>
          <td>${fmtMoney(r.net_amount)}</td><td>${r.invoices ?? "—"}</td><td>${r.units ?? "—"}</td>
-         <td>${esc(r.note || "—")}</td>
-         <td style="white-space:nowrap"><button class="btn small" data-edit-sale="${r.id}">تعديل</button>
-         <button class="btn danger small" data-del-sale="${r.id}">حذف</button></td></tr>`).join("")
+         <td>${esc(r.note || "—")}</td></tr>`).join("")
     : `<tr><td colspan="7" style="color:var(--muted)">لا توجد مبيعات مسجلة لهذا الشهر بعد.</td></tr>`;
+  await renderTargetsList();
   const keepSaleEmp = $("#sale-emp").value;
   $("#sale-emp").innerHTML = `<option value="">— الفرع كله —</option>` +
     emps.map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join("");
@@ -835,10 +890,61 @@ async function renderSales(){
   if(!editingSaleId) $("#sale-date").value = todayStr();
 }
 $("#sales-month").addEventListener("change", renderSales);
-$("#sales-target").addEventListener("change", async e => {
+// ===== إدارة التارجت الشهري (المدير فقط) — إضافة / تعديل / حذف، بلا أي قيمة ثابتة =====
+async function renderTargetsList(){
+  const all = await db.all("settings");
+  const targets = all.filter(r => String(r.setting_key).startsWith("target_"))
+    .map(r => ({ month: String(r.setting_key).slice(7), value: Number(r.value) || 0, id: r.id }))
+    .sort((a,b) => b.month.localeCompare(a.month));
+  $("#targets-list").innerHTML = targets.length ? targets.map(t =>
+    `<div class="task"><div class="t">${fmtMonth(t.month)} — ${fmtMoney(t.value)} جنيه</div>
+     <div class="acts"><button class="btn small" data-edit-target="${t.month}">تعديل</button>
+     <button class="btn danger small" data-del-target="${t.month}">حذف</button></div></div>`).join("")
+    : `<div class="note">لا توجد أهداف محفوظة بعد — حدد الشهر والهدف أعلاه ثم اضغط «حفظ الهدف».</div>`;
+}
+$("#btn-target-save").addEventListener("click", async () => {
+  if(!currentUser || currentUser.role !== "manager") return;
   const month = $("#sales-month").value;
-  await db.setSetting("target_" + month, e.target.value || "0");
+  const val = Number($("#sales-target").value || 0);
+  if(!month){ showMsg($("#sales-target-msg"), "حدد الشهر أولاً.", "err"); return; }
+  if(!val || val <= 0){ showMsg($("#sales-target-msg"), "ادخل مبلغ الهدف (أكبر من صفر).", "err"); return; }
+  await db.setSetting("target_" + month, String(val));
+  showMsg($("#sales-target-msg"), "تم حفظ هدف " + fmtMonth(month) + ": " + fmtMoney(val) + " جنيه.", "ok");
   await renderSales();
+});
+$("#btn-target-del").addEventListener("click", async () => {
+  if(!currentUser || currentUser.role !== "manager") return;
+  const month = $("#sales-month").value;
+  if(!month) return;
+  const rows = await db.all("settings", { setting_key: "target_" + month });
+  if(!rows.length){ showMsg($("#sales-target-msg"), "لا يوجد هدف محفوظ لهذا الشهر.", "note"); return; }
+  if(!confirm("حذف هدف " + fmtMonth(month) + " نهائياً؟")) return;
+  await db.remove("settings", rows[0].id);
+  $("#sales-target").value = "";
+  showMsg($("#sales-target-msg"), "تم حذف هدف " + fmtMonth(month) + ".", "ok");
+  await renderSales();
+});
+document.addEventListener("click", async e => {
+  const et = e.target.closest("[data-edit-target]");
+  if(et){
+    if(!currentUser || currentUser.role !== "manager") return;
+    const month = et.dataset.editTarget;
+    const rows = await db.all("settings", { setting_key: "target_" + month });
+    $("#sales-month").value = month;
+    $("#sales-target").value = rows.length ? rows[0].value : "";
+    await renderSales();
+    $("#sales-target").focus();
+    return;
+  }
+  const dt = e.target.closest("[data-del-target]");
+  if(dt){
+    if(!currentUser || currentUser.role !== "manager") return;
+    const month = dt.dataset.delTarget;
+    if(!confirm("حذف هدف " + fmtMonth(month) + " نهائياً؟")) return;
+    const rows = await db.all("settings", { setting_key: "target_" + month });
+    if(rows.length) await db.remove("settings", rows[0].id);
+    await renderSales();
+  }
 });
 let editingSaleId = null; // تعديل إدخال مبيعات (المدير فقط) — null يعني إضافة جديدة
 function resetSaleForm(){
@@ -923,6 +1029,7 @@ async function renderTeam(){
       <div class="acts">
         <button class="btn small" data-team-save="${emp.id}">حفظ التعديلات</button>
         ${emp.id !== currentUser.id ? `<button class="btn ghost small" data-team-reset="${emp.id}">إعادة تعيين كلمة المرور</button>` : ""}
+      ${emp.id !== currentUser.id ? `<button class="btn danger small" data-team-del="${emp.id}">حذف الموظف</button>` : ""}
       </div>
     </div>`).join("");
 }
@@ -944,6 +1051,26 @@ document.addEventListener("click", async e => {
     await db.update("employees", reset.dataset.teamReset, { password_hash: null });
     alert("تمت إعادة التعيين.");
     await renderTeam();
+    return;
+  }
+  const delEmp = e.target.closest("[data-team-del]");
+  if(delEmp){
+    if(!currentUser || currentUser.role !== "manager") return;
+    const id = delEmp.dataset.teamDel;
+    if(id === currentUser.id) return;
+    const emps = await getEmployees();
+    const emp = emps.find(x => x.id === id);
+    if(!emp) return;
+    if(!confirm(`حذف الموظف ${emp.name} نهائياً؟ سيتم حذف مهامه وشيفتاته وإجازاته وسجلات تنفيذه أيضاً، وتُحفظ مبيعاته باسم الفرع.`)) return;
+    for(const t of ["tasks","daily_checks","shifts","leaves"]){
+      const rows = await db.all(t, { employee_id: id });
+      for(const r of rows){ try{ await db.remove(t, r.id); }catch(err){} }
+    }
+    const srows = await db.all("sales_days", { employee_id: id });
+    for(const r of srows){ try{ await db.update("sales_days", r.id, { employee_id: null }); }catch(err){} }
+    await db.remove("employees", id);
+    alert("تم حذف الموظف.");
+    await renderTeam();
   }
 });
 
@@ -952,7 +1079,11 @@ async function renderReports(){
   const fromEl = $("#rep-from"), toEl = $("#rep-to");
   if(!fromEl.value){ fromEl.value = monthKey() + "-01"; }
   if(!toEl.value){ toEl.value = todayStr(); }
-  const from = fromEl.value, to = toEl.value;
+  let from = fromEl.value, to = toEl.value;
+  if(from > to){ const t = from; from = to; to = t; fromEl.value = from; toEl.value = to; }
+  if(addDays(from, 366) < to){ to = addDays(from, 366); toEl.value = to; }
+  $("#rep-table").innerHTML = `<tr><td colspan="6" style="color:var(--muted)">جارٍ حساب التقرير…</td></tr>`;
+  try{
   const emps = (await getEmployees()).filter(e => e.role !== "manager");
   let html = `<tr><th>الموظف</th><th>مهام متوقعة</th><th>معتمدة</th><th>نسبة الإنجاز</th><th>متوسط الجودة</th><th>مبيعات الفترة</th></tr>`;
   // حساب كل موظف بالتوازي بدل التتابع (كان يجمّد الصفحة أثناء تحميل التقرير)
@@ -973,6 +1104,9 @@ async function renderReports(){
   $("#rep-table").innerHTML = html;
   $("#btn-rep-csv").onclick = () => downloadCSV(`report-${from}_to_${to}.csv`,
     [["الموظف","مهام متوقعة","معتمدة","نسبة الإنجاز","متوسط الجودة","مبيعات الفترة (جنيه)"], ...rows]);
+  }catch(err){
+    $("#rep-table").innerHTML = `<tr><td colspan="6" style="color:#fca5a5">تعذر حساب التقرير: ${esc(err.message || err)}</td></tr>`;
+  }
 }
 $("#rep-from").addEventListener("change", renderReports);
 $("#rep-to").addEventListener("change", renderReports);
@@ -1073,5 +1207,9 @@ $("#btn-demo").addEventListener("click", async () => {
   showView("view-login");
   showMsg($("#login-msg"), "وضع المعاينة: البيانات تُحفظ في هذا المتصفح فقط.", "note");
 });
+
+// زر الرجوع للأعلى — يظهر بعد التمرير لأسفل ويعمل من أي تبويب بما فيه التقارير
+window.addEventListener("scroll", () => { const b = $("#btn-top"); if(b) b.classList.toggle("hidden", window.scrollY < 400); }, { passive: true });
+$("#btn-top").addEventListener("click", () => window.scrollTo({ top: 0, behavior: "smooth" }));
 
 init();

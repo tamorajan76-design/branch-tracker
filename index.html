@@ -360,12 +360,13 @@ footer{color:var(--muted);font-size:12px;text-align:center;padding:20px}
           <p class="sub" id="sales-note" style="margin-top:8px"></p>
           <div class="card" style="background:var(--card2)">
             <h3>الأهداف الشهرية المحفوظة</h3>
-            <p class="sub" style="margin:0 0 10px">أضف هدفاً لشهر جديد من الحقول أعلاه ثم اضغط «حفظ الهدف»، أو عدّل أو احذف أي هدف من القائمة — للمدير فقط.</p>
+            <p class="sub" style="margin:0 0 10px">للتعديل: اختر الشهر من الحقل أعلاه (سيظهر هدفه المحفوظ) وغيّر المبلغ ثم اضغط «حفظ الهدف». للحذف: اختر الشهر ثم اضغط «حذف الهدف» — للمدير فقط.</p>
             <div id="targets-list"></div>
           </div>
         </div>
         <div class="card">
           <h3>تسجيل مبيعات يومية</h3>
+          <p class="sub">الحفظ لنفس التاريخ ونفس الموظف (أو الفرع كله) يحدّث المبلغ المسجل بدل إضافة صف جديد — فالتعديل يتم من هذا النموذج نفسه.</p>
           <form id="form-sale">
             <div class="row">
               <div><label>التاريخ</label><input id="sale-date" type="date" required></div>
@@ -378,9 +379,27 @@ footer{color:var(--muted);font-size:12px;text-align:center;padding:20px}
             </div>
             <div style="margin-top:10px"><label>ملاحظة (اختياري)</label><input id="sale-note" placeholder="مثال: مبيعات عرض الجمعة"></div>
             <button class="btn" type="submit" id="btn-sale-submit" style="margin-top:12px">حفظ</button>
-            <button class="btn ghost hidden" type="button" id="btn-sale-cancel" style="margin-top:12px">إلغاء التعديل</button>
           </form>
+          <div id="sale-msg" style="margin-top:10px"></div>
           <div class="twrap" style="margin-top:12px"><table id="sales-table"></table></div>
+        </div>
+        <div class="card">
+          <h3>حذف إدخال مبيعات يدوياً</h3>
+          <p class="sub">اختر الإدخال من القائمة (التاريخ — الموظف — المبلغ) ثم اضغط «حذف الإدخال» مع تأكيد. القائمة تعرض مبيعات الشهر المحدد أعلاه.</p>
+          <div class="row" style="align-items:flex-end">
+            <div style="flex:2;min-width:200px"><label>الإدخال المسجل</label><select id="sale-del-select"></select></div>
+            <div><button class="btn danger" type="button" id="btn-sale-del">حذف الإدخال</button></div>
+          </div>
+          <div id="sale-del-msg" style="margin-top:10px"></div>
+        </div>
+        <div class="card">
+          <h3>رفع ملف مبيعات يومية (.xlsx)</h3>
+          <p class="sub">ارفع ملف إكسل فيه عمودان: <b>التاريخ</b> و<b>المبيعات</b> (أو المبلغ) — بالعربي أو الإنجليزي. كل صف يُدخل مبيعات يوم (تاريخ + مبلغ)؛ ولو التاريخ موجود أصلاً يُحدَّث مبلغه بدل التكرار. الملف يُدخل مبيعات الفرع كله.</p>
+          <div class="row" style="align-items:flex-end">
+            <div style="flex:2;min-width:200px"><label>ملف المبيعات (.xlsx)</label><input type="file" id="sales-file" accept=".xlsx,.xls"></div>
+            <div><button class="btn" type="button" id="btn-sales-upload">استيراد المبيعات</button></div>
+          </div>
+          <div id="sales-import-status" style="margin-top:10px"></div>
         </div>
       </div>
 
@@ -408,6 +427,6 @@ footer{color:var(--muted);font-size:12px;text-align:center;padding:20px}
 </main>
 <footer>Branch Tracker — adidas Originals Alexandria (STADICCA)</footer>
 <button id="btn-top" class="hidden" type="button" title="الرجوع للأعلى">↑ الأعلى</button>
-<script src="app.js?v=20261203b"></script>
+<script src="app.js?v=20261203c"></script>
 </body>
 </html>

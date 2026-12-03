@@ -95,7 +95,9 @@ async function loadShiftPlan(){
 // ثم صفوف ملخص MORNING/NIGHT/Full/OFF/TOTAL. تُتجاهل صفوف الموظفين غير الموجودين في التطبيق.
 function planCellToISO(v){
   if(v == null || v === "") return null;
-  if(v instanceof Date && !isNaN(v)) return v.getFullYear() + "-" + String(v.getMonth()+1).padStart(2,"0") + "-" + String(v.getDate()).padStart(2,"0");
+  // فحص نوع التاريخ عبر Object.prototype.toString لا instanceof حتى يعمل
+  // مع كائنات Date من أي سياق (مثلاً من مكتبة SheetJS) — instanceof يفشل عبر العوالم.
+  if(Object.prototype.toString.call(v) === "[object Date]" && !isNaN(v.getTime())) return v.getFullYear() + "-" + String(v.getMonth()+1).padStart(2,"0") + "-" + String(v.getDate()).padStart(2,"0");
   if(typeof v === "number" && v > 20000 && v < 80000){
     // رقم تسلسلي لإكسل (أيام منذ 1899-12-30)
     const ms = Math.round((v - 25569) * 86400 * 1000);
@@ -246,9 +248,23 @@ const db = {
     return fallback;
   },
   async setSetting(key, value){
-    const rows = await this.all("settings", { setting_key: key });
-    if(rows.length) return this.update("settings", rows[0].id, { value: String(value) });
-    return this.insert("settings", { setting_key: key, value: String(value) });
+    // جدول settings مفتاحه الأساسي setting_key وليس فيه عمود id —
+    // لذلك التحديث لا يتم عبر db.update (الذي يطابق بـ id) بل بـ upsert على setting_key،
+    // وإلا فشل حفظ أي هدف/خطة موجودة أصلاً بصمت (كان هذا سبب تعطل تعديل التارجت).
+    return this.upsert("settings", { setting_key: key, value: String(value) }, ["setting_key"]);
+  },
+  async removeWhere(table, filters){
+    // حذف بلا عمود id (مثل جدول settings الذي مفتاحه setting_key)
+    if(MODE === "supabase"){
+      let q = sb.from(table).delete();
+      for(const k in filters) q = q.eq(k, filters[k]);
+      const { error } = await q;
+      if(error) throw error;
+    } else {
+      const d = lsInit();
+      d[table] = (d[table] || []).filter(r => !Object.keys(filters).every(k => String(r[k]) === String(filters[k])));
+      lsSave(d);
+    }
   }
 };
 
@@ -1037,34 +1053,42 @@ async function renderSales(){
     : "حدد هدف الشهر من الحقل أعلاه ليظهر التقدم.";
   const emps = await getEmployees();
   const emap = Object.fromEntries(emps.map(e => [e.id, e]));
-  // عمود الإجراءات أولاً (أقصى اليمين) حتى تظهر أزرار التعديل/الحذف على الموبايل بدون تمرير أفقي
+  // الجدول للعرض فقط — بلا أي أزرار: التعديل من نموذج التسجيل أعلاه
+  // (نفس التاريخ + نفس الموظف = تحديث)، والحذف من قائمة الحذف اليدوي أدناه.
+  const sorted = rows.sort((a,b) => b.sale_date.localeCompare(a.sale_date) || String(b.id).localeCompare(String(a.id)));
   $("#sales-table").innerHTML = rows.length
-    ? `<tr><th></th><th>التاريخ</th><th>الموظف</th><th>الصافي</th><th>فواتير</th><th>قطع</th><th>ملاحظة</th></tr>` +
-      rows.sort((a,b) => b.sale_date.localeCompare(a.sale_date)).map(r =>
-        `<tr><td style="white-space:nowrap"><button class="btn small" data-edit-sale="${r.id}">تعديل</button>
-         <button class="btn danger small" data-del-sale="${r.id}">حذف</button></td>
-         <td>${fmtDate(r.sale_date)}</td><td>${esc(emap[r.employee_id]?.name || "الفرع")}</td>
+    ? `<tr><th>التاريخ</th><th>الموظف</th><th>الصافي</th><th>فواتير</th><th>قطع</th><th>ملاحظة</th></tr>` +
+      sorted.map(r =>
+        `<tr><td>${fmtDate(r.sale_date)}</td><td>${esc(emap[r.employee_id]?.name || "الفرع")}</td>
          <td>${fmtMoney(r.net_amount)}</td><td>${r.invoices ?? "—"}</td><td>${r.units ?? "—"}</td>
          <td>${esc(r.note || "—")}</td></tr>`).join("")
-    : `<tr><td colspan="7" style="color:var(--muted)">لا توجد مبيعات مسجلة لهذا الشهر بعد.</td></tr>`;
+    : `<tr><td colspan="6" style="color:var(--muted)">لا توجد مبيعات مسجلة لهذا الشهر بعد.</td></tr>`;
+  // قائمة الحذف اليدوي: كل إدخال مسجل في الشهر خيار مستقل (التاريخ — الموظف — المبلغ)
+  const delSel = $("#sale-del-select");
+  if(delSel){
+    delSel.innerHTML = sorted.length
+      ? sorted.map(r => `<option value="${r.id}">${fmtDate(r.sale_date)} — ${esc(emap[r.employee_id]?.name || "الفرع")} — ${fmtMoney(r.net_amount)} جنيه</option>`).join("")
+      : `<option value="">لا توجد مبيعات مسجلة لهذا الشهر</option>`;
+  }
   await renderTargetsList();
   const keepSaleEmp = $("#sale-emp").value;
   $("#sale-emp").innerHTML = `<option value="">— الفرع كله —</option>` +
     emps.map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join("");
   if(keepSaleEmp) $("#sale-emp").value = keepSaleEmp;
-  if(!editingSaleId) $("#sale-date").value = todayStr();
+  $("#sale-date").value = todayStr();
 }
 $("#sales-month").addEventListener("change", renderSales);
 // ===== إدارة التارجت الشهري (المدير فقط) — إضافة / تعديل / حذف، بلا أي قيمة ثابتة =====
 async function renderTargetsList(){
   const all = await db.all("settings");
   const targets = all.filter(r => String(r.setting_key).startsWith("target_"))
-    .map(r => ({ month: String(r.setting_key).slice(7), value: Number(r.value) || 0, id: r.id }))
+    .map(r => ({ month: String(r.setting_key).slice(7), value: Number(r.value) || 0 }))
     .sort((a,b) => b.month.localeCompare(a.month));
+  // القائمة للعرض فقط — بلا أزرار: التعديل والحذف من حقلي الشهر والهدف أعلاه
+  // (اختر الشهر فيظهر هدفه المحفوظ، غيّر المبلغ واضغط «حفظ الهدف» للتعديل،
+  // أو اضغط «حذف الهدف» للحذف) — نفس أسلوب النموذج المتبع في المبيعات.
   $("#targets-list").innerHTML = targets.length ? targets.map(t =>
-    `<div class="task"><div class="t">${fmtMonth(t.month)} — ${fmtMoney(t.value)} جنيه</div>
-     <div class="acts"><button class="btn small" data-edit-target="${t.month}">تعديل</button>
-     <button class="btn danger small" data-del-target="${t.month}">حذف</button></div></div>`).join("")
+    `<div class="task"><div class="t">${fmtMonth(t.month)} — ${fmtMoney(t.value)} جنيه</div></div>`).join("")
     : `<div class="note">لا توجد أهداف محفوظة بعد — حدد الشهر والهدف أعلاه ثم اضغط «حفظ الهدف».</div>`;
 }
 $("#btn-target-save").addEventListener("click", async () => {
@@ -1073,8 +1097,13 @@ $("#btn-target-save").addEventListener("click", async () => {
   const val = Number($("#sales-target").value || 0);
   if(!month){ showMsg($("#sales-target-msg"), "حدد الشهر أولاً.", "err"); return; }
   if(!val || val <= 0){ showMsg($("#sales-target-msg"), "ادخل مبلغ الهدف (أكبر من صفر).", "err"); return; }
-  await db.setSetting("target_" + month, String(val));
-  showMsg($("#sales-target-msg"), "تم حفظ هدف " + fmtMonth(month) + ": " + fmtMoney(val) + " جنيه.", "ok");
+  try{
+    await db.setSetting("target_" + month, String(val));
+    showMsg($("#sales-target-msg"), "تم حفظ هدف " + fmtMonth(month) + ": " + fmtMoney(val) + " جنيه.", "ok");
+  }catch(err){
+    showMsg($("#sales-target-msg"), "تعذّر حفظ الهدف: " + (err.message || err), "err");
+    return;
+  }
   await renderSales();
 });
 $("#btn-target-del").addEventListener("click", async () => {
@@ -1084,91 +1113,175 @@ $("#btn-target-del").addEventListener("click", async () => {
   const rows = await db.all("settings", { setting_key: "target_" + month });
   if(!rows.length){ showMsg($("#sales-target-msg"), "لا يوجد هدف محفوظ لهذا الشهر.", "note"); return; }
   if(!confirm("حذف هدف " + fmtMonth(month) + " نهائياً؟")) return;
-  await db.remove("settings", rows[0].id);
-  $("#sales-target").value = "";
-  showMsg($("#sales-target-msg"), "تم حذف هدف " + fmtMonth(month) + ".", "ok");
-  await renderSales();
-});
-document.addEventListener("click", async e => {
-  const et = e.target.closest("[data-edit-target]");
-  if(et){
-    if(!currentUser || currentUser.role !== "manager") return;
-    const month = et.dataset.editTarget;
-    const rows = await db.all("settings", { setting_key: "target_" + month });
-    $("#sales-month").value = month;
-    $("#sales-target").value = rows.length ? rows[0].value : "";
-    await renderSales();
-    $("#sales-target").focus();
+  try{
+    // settings بلا عمود id — الحذف بمفتاح setting_key (انظر db.removeWhere)
+    await db.removeWhere("settings", { setting_key: "target_" + month });
+    $("#sales-target").value = "";
+    showMsg($("#sales-target-msg"), "تم حذف هدف " + fmtMonth(month) + ".", "ok");
+  }catch(err){
+    showMsg($("#sales-target-msg"), "تعذّر حذف الهدف: " + (err.message || err), "err");
     return;
   }
-  const dt = e.target.closest("[data-del-target]");
-  if(dt){
-    if(!currentUser || currentUser.role !== "manager") return;
-    const month = dt.dataset.delTarget;
-    if(!confirm("حذف هدف " + fmtMonth(month) + " نهائياً؟")) return;
-    const rows = await db.all("settings", { setting_key: "target_" + month });
-    if(rows.length) await db.remove("settings", rows[0].id);
-    await renderSales();
-  }
+  await renderSales();
 });
-let editingSaleId = null; // تعديل إدخال مبيعات (المدير فقط) — null يعني إضافة جديدة
-function resetSaleForm(){
-  editingSaleId = null;
-  $("#btn-sale-submit").textContent = "حفظ";
-  $("#btn-sale-cancel").classList.add("hidden");
+// ============================== المبيعات اليدوية + استيراد ملف ==============================
+// التعديل والحذف من نماذج فقط — لا توجد أزرار داخل جدول المبيعات ولا داخل قائمة الأهداف.
+// (الأزرار المضمّنة داخل الجداول كانت تفشل بصمت عند أي تعثر في الاتصال بقاعدة البيانات:
+//  المعالج يجلب الصف أولاً ثم يملأ النموذج، فلو فشل الطلب لم يظهر أي رد فعل إطلاقاً.
+//  النماذج الجديدة تظهر رسالة نجاح أو خطأ صريحة بعد كل عملية.)
+// حفظ يدوي (المدير فقط): إضافة أو تحديث — نفس التاريخ + نفس الموظف = تحديث المبلغ.
+async function upsertSale(payload){
+  // لا يوجد قيد فريد على (sale_date, employee_id) في قاعدة البيانات،
+  // لذلك يُبحث عن إدخال مطابق أولاً ثم يُحدَّث، وإلا يُنشأ صف جديد.
+  const sameDay = await db.all("sales_days", { sale_date: payload.sale_date });
+  const existing = sameDay.find(r => (r.employee_id || null) === (payload.employee_id || null));
+  if(existing) return { row: await db.update("sales_days", existing.id, payload), updated: true };
+  return { row: await db.insert("sales_days", payload), updated: false };
 }
 $("#form-sale").addEventListener("submit", async e => {
   e.preventDefault();
+  if(!currentUser || currentUser.role !== "manager") return;
+  const msgEl = $("#sale-msg");
+  const date = $("#sale-date").value;
+  const net = Number($("#sale-net").value || 0);
+  if(!date){ showMsg(msgEl, "حدد تاريخ المبيعات أولاً.", "err"); return; }
+  if(!net || net <= 0){ showMsg(msgEl, "ادخل مبلغ المبيعات (أكبر من صفر).", "err"); return; }
   const payload = {
-    sale_date: $("#sale-date").value,
+    sale_date: date,
     employee_id: $("#sale-emp").value || null,
-    net_amount: Number($("#sale-net").value || 0),
+    net_amount: net,
     invoices: $("#sale-invoices").value ? Number($("#sale-invoices").value) : null,
     units: $("#sale-units").value ? Number($("#sale-units").value) : null,
     note: $("#sale-note").value.trim() || null
   };
-  if(editingSaleId){
-    await db.update("sales_days", editingSaleId, payload);
-    alert("تم حفظ التعديل.");
-  } else {
-    await db.insert("sales_days", payload);
-  }
-  e.target.reset();
-  $("#sale-date").value = todayStr();
-  resetSaleForm();
-  await renderSales();
-});
-$("#btn-sale-cancel").addEventListener("click", () => {
-  $("#form-sale").reset();
-  $("#sale-date").value = todayStr();
-  resetSaleForm();
-});
-document.addEventListener("click", async e => {
-  const edit = e.target.closest("[data-edit-sale]");
-  if(edit){
-    if(!currentUser || currentUser.role !== "manager") return;
-    const rows = await db.all("sales_days", { id: edit.dataset.editSale });
-    const r = rows[0]; if(!r) return;
-    editingSaleId = r.id;
-    $("#sale-date").value = r.sale_date || todayStr();
-    $("#sale-emp").value = r.employee_id || "";
-    $("#sale-net").value = r.net_amount ?? "";
-    $("#sale-invoices").value = r.invoices ?? "";
-    $("#sale-units").value = r.units ?? "";
-    $("#sale-note").value = r.note || "";
-    $("#btn-sale-submit").textContent = "حفظ التعديل";
-    $("#btn-sale-cancel").classList.remove("hidden");
-    $("#form-sale").scrollIntoView({ behavior: "smooth", block: "start" });
-    return;
-  }
-  const del = e.target.closest("[data-del-sale]");
-  if(del){
-    if(!currentUser || currentUser.role !== "manager") return;
-    if(!confirm("حذف إدخال المبيعات هذا نهائياً؟")) return;
-    await db.remove("sales_days", del.dataset.delSale);
+  try{
+    const { updated } = await upsertSale(payload);
+    e.target.reset();
+    $("#sale-date").value = todayStr();
+    showMsg(msgEl, updated
+      ? "تم تحديث مبيعات " + fmtDate(date) + " إلى " + fmtMoney(net) + " جنيه."
+      : "تم حفظ مبيعات " + fmtDate(date) + ": " + fmtMoney(net) + " جنيه.", "ok");
     await renderSales();
+  }catch(err){
+    showMsg(msgEl, "تعذّر حفظ المبيعات: " + (err.message || err), "err");
   }
 });
+// حذف يدوي (المدير فقط): اختيار الإدخال من القائمة ثم حذف مع تأكيد.
+$("#btn-sale-del").addEventListener("click", async () => {
+  if(!currentUser || currentUser.role !== "manager") return;
+  const sel = $("#sale-del-select");
+  const msgEl = $("#sale-del-msg");
+  const id = sel.value;
+  if(!id){ showMsg(msgEl, "لا يوجد إدخال محدد للحذف — لا توجد مبيعات مسجلة لهذا الشهر.", "note"); return; }
+  const label = (sel.options[sel.selectedIndex] && sel.options[sel.selectedIndex].textContent) || "";
+  if(!confirm("حذف إدخال المبيعات «" + label + "» نهائياً؟")) return;
+  try{
+    await db.remove("sales_days", id);
+    showMsg(msgEl, "تم حذف الإدخال.", "ok");
+    await renderSales();
+  }catch(err){
+    showMsg(msgEl, "تعذّر حذف الإدخال: " + (err.message || err), "err");
+  }
+});
+
+// ---------- قراءة ملف مبيعات يومية (XLSX) ----------
+// الأعمدة المقبولة (بالعربي أو الإنجليزي، بأي ترتيب):
+//   التاريخ: "التاريخ" | "تاريخ" | "date" | "اليوم" | "day"
+//   المبلغ:  "المبيعات" | "المبلغ" | "المبيعات اليومية" | "amount" | "sales" | "net" | "الصافي" | "صافي المبيعات" | "net_amount"
+// كل صف = مبيعات يوم واحد للفرع كله؛ ونفس التاريخ في الملف أو في قاعدة البيانات يُحدَّث بدل التكرار.
+const SALES_DATE_HEADERS = ["التاريخ","تاريخ","date","اليوم","day"];
+const SALES_AMOUNT_HEADERS = ["المبيعات","المبلغ","المبيعات اليومية","amount","sales","net","الصافي","صافي المبيعات","net_amount"];
+const normSalesHeader = h => String(h ?? "").trim().toLowerCase().replace(/[\s_]+/g, " ");
+function parseSalesAmount(v){
+  if(v == null || v === "") return null;
+  if(typeof v === "number") return isFinite(v) ? v : null;
+  const s = String(v).trim()
+    .replace(/[٠-٩]/g, ch => "٠١٢٣٤٥٦٧٨٩".indexOf(ch))
+    .replace(/[,\s]/g, "")
+    .replace(/جنيه|ج\.م|EGP|LE/gi, "");
+  if(s === "") return null;
+  const n = Number(s);
+  return isFinite(n) ? n : null;
+}
+function parseSalesImportRows(rows){
+  // يبحث عن صف ترويسة فيه عمود تاريخ وعمود مبلغ، ثم يقرأ الصفوف التي بعده.
+  // يعيد { entries: [{sale_date, net_amount}], rejected: [{row, reason}], error }.
+  let dateCol = -1, amtCol = -1, headerIdx = -1;
+  for(let i = 0; i < rows.length; i++){
+    const r = rows[i] || [];
+    let d = -1, a = -1;
+    r.forEach((c, idx) => {
+      const h = normSalesHeader(c);
+      if(d < 0 && SALES_DATE_HEADERS.some(x => normSalesHeader(x) === h)) d = idx;
+      if(a < 0 && SALES_AMOUNT_HEADERS.some(x => normSalesHeader(x) === h)) a = idx;
+    });
+    if(d >= 0 && a >= 0){ dateCol = d; amtCol = a; headerIdx = i; break; }
+  }
+  if(headerIdx < 0) return { entries: [], rejected: [], error: "no-header" };
+  const entries = [], rejected = [];
+  for(let i = headerIdx + 1; i < rows.length; i++){
+    const r = rows[i] || [];
+    if(!r.some(c => String(c ?? "").trim() !== "")) continue; // صف فارغ
+    const rawDate = r[dateCol], rawAmt = r[amtCol];
+    const iso = planCellToISO(rawDate);
+    if(!iso){
+      rejected.push({ row: i + 1, reason: "التاريخ غير مفهوم: " + String(rawDate ?? "").trim() }); continue;
+    }
+    const parts = iso.split("-").map(Number);
+    const pd = parseDay(iso);
+    if(parts.length !== 3 || pd.getUTCFullYear() !== parts[0] || pd.getUTCMonth() + 1 !== parts[1] || pd.getUTCDate() !== parts[2]){
+      rejected.push({ row: i + 1, reason: "التاريخ غير صالح: " + String(rawDate ?? "").trim() }); continue;
+    }
+    const amt = parseSalesAmount(rawAmt);
+    if(amt == null || amt < 0){
+      rejected.push({ row: i + 1, reason: "المبلغ غير مفهوم: " + String(rawAmt ?? "").trim() }); continue;
+    }
+    entries.push({ sale_date: iso, net_amount: amt });
+  }
+  return { entries, rejected, error: null };
+}
+async function handleSalesUpload(){
+  if(!currentUser || currentUser.role !== "manager") return;
+  const input = $("#sales-file");
+  const status = $("#sales-import-status");
+  const file = input.files && input.files[0];
+  if(!file){ status.innerHTML = `<div class="err">اختر ملف المبيعات (.xlsx) أولاً.</div>`; return; }
+  const btn = $("#btn-sales-upload");
+  btn.disabled = true;
+  status.innerHTML = `<div class="note"><span class="spin"></span>جارٍ قراءة الملف…</div>`;
+  try{
+    const ok = await loadXLSXLib();
+    if(!ok) throw new Error("تعذّر تحميل مكتبة قراءة ملفات الإكسل — تأكد من الاتصال بالإنترنت وحاول مجدداً.");
+    const buf = await file.arrayBuffer();
+    const wb = XLSX.read(buf, { type: "array", cellDates: true });
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    if(!ws) throw new Error("الملف بلا أوراق — تأكد أنه ملف إكسل صالح.");
+    const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "", raw: true });
+    const parsed = parseSalesImportRows(rows);
+    if(parsed.error === "no-header"){
+      throw new Error("تعذّرت قراءة الملف — تأكد أنه ملف مبيعات يومية فيه عمودا «التاريخ» و«المبيعات» (أو المبلغ) في صف الترويسة.");
+    }
+    if(!parsed.entries.length && !parsed.rejected.length){
+      throw new Error("الملف بلا صفوف مبيعات — أضف صفاً واحداً على الأقل فيه تاريخ ومبلغ.");
+    }
+    let inserted = 0, updated = 0;
+    for(const en of parsed.entries){
+      const res = await upsertSale({ sale_date: en.sale_date, employee_id: null, net_amount: en.net_amount, invoices: null, units: null, note: null });
+      if(res.updated) updated++; else inserted++;
+    }
+    const rejTxt = parsed.rejected.length
+      ? "<br>صفوف مرفوضة (" + parsed.rejected.length + "): " + parsed.rejected.slice(0, 5).map(r => "صف " + r.row + " — " + esc(r.reason)).join("؛ ") + (parsed.rejected.length > 5 ? "…" : "")
+      : "";
+    status.innerHTML = `<div class="ok">تم الاستيراد ✓ — ${inserted} صف جديد، ${updated} صف محدّث${parsed.rejected.length ? "، " + parsed.rejected.length + " صف مرفوض" : ""}.${rejTxt}</div>`;
+    input.value = "";
+    await renderSales();
+  }catch(err){
+    status.innerHTML = `<div class="err">${esc(err.message || err)}</div>`;
+  }finally{
+    btn.disabled = false;
+  }
+}
+$("#btn-sales-upload").addEventListener("click", handleSalesUpload);
 
 // ============================== TEAM ========================================
 async function renderTeam(){

@@ -28,7 +28,7 @@ input,select,textarea{font-family:inherit;font-size:15px;color:var(--text);
 input:focus,select:focus,textarea:focus{outline:2px solid var(--accent);border-color:var(--accent)}
 label{display:block;font-size:13px;color:var(--muted);margin:0 0 5px}
 header.top{
-  position:sticky;top:0;z-index:10;background:rgba(13,17,23,.95);backdrop-filter:blur(6px);
+  position:sticky;top:0;z-index:10;background:#0d1117;
   border-bottom:1px solid var(--border);padding:12px 16px;
 }
 .wrap{max-width:1060px;margin:0 auto;padding:0 14px}
@@ -206,7 +206,7 @@ footer{color:var(--muted);font-size:12px;text-align:center;padding:20px}
       <div id="emp-schedule" class="tabpanel hidden">
         <div class="card">
           <h2>جدول الشيفتات — هذا الأسبوع</h2>
-          <p class="sub">صباحي 09:00–18:00 • مسائي 13:00–22:00 • أجازتك الأسبوعية الثابتة مظللة.</p>
+          <p class="sub">الأسابيع من 14 نوفمبر إلى 11 ديسمبر 2026 تعرض شيفتك كما هو مكتوب في ملف خطة العمل الأسبوعية. خارجها: صباحي 09:00–18:00 • مسائي 13:00–22:00.</p>
           <div class="twrap"><table id="emp-schedule-table"></table></div>
         </div>
       </div>
@@ -226,7 +226,6 @@ footer{color:var(--muted);font-size:12px;text-align:center;padding:20px}
         <button class="tab active" data-tab="mgr-dash">لوحة المتابعة</button>
         <button class="tab" data-tab="mgr-assign">توزيع المهام</button>
         <button class="tab" data-tab="mgr-shifts">الشيفتات</button>
-        <button class="tab" data-tab="mgr-inv">الجرد</button>
         <button class="tab" data-tab="mgr-sales">المبيعات</button>
         <button class="tab" data-tab="mgr-team">الفريق</button>
         <button class="tab" data-tab="mgr-reports">التقارير</button>
@@ -290,7 +289,8 @@ footer{color:var(--muted);font-size:12px;text-align:center;padding:20px}
               <label style="display:flex;gap:8px;align-items:center;margin:0"><input type="checkbox" id="task-photo" style="width:auto"> تتطلب صورة إثبات</label>
               <label style="display:flex;gap:8px;align-items:center;margin:0"><input type="checkbox" id="task-recurring" style="width:auto"> مهمة يومية متكررة</label>
             </div>
-            <button class="btn" type="submit" style="margin-top:14px">توزيع المهمة</button>
+            <button class="btn" type="submit" id="btn-task-submit" style="margin-top:14px">توزيع المهمة</button>
+            <button class="btn ghost hidden" type="button" id="btn-task-cancel" style="margin-top:14px">إلغاء التعديل</button>
           </form>
         </div>
         <div class="card">
@@ -302,7 +302,7 @@ footer{color:var(--muted);font-size:12px;text-align:center;padding:20px}
       <div id="mgr-shifts" class="tabpanel hidden">
         <div class="card">
           <h2>جدول الشيفتات الأسبوعي</h2>
-          <p class="sub">اضغط على أي خانة لتبديل نوع الشيفت: صباحي ← مسائي ← أجازة ← إجازة مسجلة. الأجازات الأسبوعية الثابتة تُحسب تلقائياً.</p>
+          <p class="sub">الأسابيع من 14 نوفمبر إلى 11 ديسمبر 2026 تعرض نص الشيفت كما هو في ملف خطة العمل الأسبوعية ولا تُعدَّل من هنا. خارج هذه الأسابيع اضغط على أي خانة لتبديل نوع الشيفت: صباحي ← مسائي ← أجازة ← إجازة مسجلة.</p>
           <div class="row" style="margin-bottom:10px">
             <div><label>الأسبوع يبدأ من</label><input id="shifts-week" type="date"></div>
           </div>
@@ -317,40 +317,10 @@ footer{color:var(--muted);font-size:12px;text-align:center;padding:20px}
               <div><label>التاريخ</label><input id="leave-date" type="date" required></div>
               <div><label>السبب (اختياري)</label><input id="leave-reason" placeholder="مثال: إجازة سنوية"></div>
             </div>
-            <button class="btn" type="submit" style="margin-top:12px">تسجيل الإجازة</button>
+            <button class="btn" type="submit" id="btn-leave-submit" style="margin-top:12px">تسجيل الإجازة</button>
+            <button class="btn ghost hidden" type="button" id="btn-leave-cancel" style="margin-top:12px">إلغاء التعديل</button>
           </form>
           <div id="leaves-list" style="margin-top:12px"></div>
-        </div>
-      </div>
-
-      <div id="mgr-inv" class="tabpanel hidden">
-        <div class="card">
-          <h2>الجرد بالباركود</h2>
-          <p class="sub">امسح الباركود بالماسح (يعمل كلوحة مفاتيح) أو اكتبه واضغط Enter، ثم أدخل الكمية المتوقعة من النظام والكمية المعدودة فعلياً.</p>
-          <div class="row" style="margin-bottom:10px">
-            <div><label>جلسة الجرد</label><select id="inv-session"></select></div>
-            <div style="flex:0 0 auto;display:flex;align-items:flex-end"><button class="btn ghost" id="btn-new-session" type="button">جلسة جديدة</button></div>
-          </div>
-          <form id="form-inv-line">
-            <div class="row">
-              <div><label>الباركود</label><input id="inv-barcode" inputmode="numeric" autocomplete="off" placeholder="امسح أو اكتب الباركود" required></div>
-              <div><label>اسم الصنف (اختياري)</label><input id="inv-name" placeholder="مثال: حذاء رانينج أبيض 42"></div>
-            </div>
-            <div class="row" style="margin-top:10px">
-              <div><label>الكمية المتوقعة (النظام)</label><input id="inv-expected" type="number" min="0" value="0" required></div>
-              <div><label>الكمية المعدودة</label><input id="inv-counted" type="number" min="0" value="0" required></div>
-            </div>
-            <button class="btn" type="submit" style="margin-top:12px">إضافة السطر</button>
-          </form>
-        </div>
-        <div class="card">
-          <h3>سطور الجرد والفروقات</h3>
-          <div class="kpis" id="inv-summary" style="margin-bottom:12px"></div>
-          <div class="twrap"><table id="inv-table"></table></div>
-          <div class="row" style="margin-top:12px">
-            <button class="btn ghost" id="btn-inv-csv" type="button">تصدير CSV</button>
-            <button class="btn danger" id="btn-inv-close" type="button">إغلاق الجلسة</button>
-          </div>
         </div>
       </div>
 
@@ -381,7 +351,9 @@ footer{color:var(--muted);font-size:12px;text-align:center;padding:20px}
               <div><label>عدد الفواتير</label><input id="sale-invoices" type="number" min="0"></div>
               <div><label>عدد القطع</label><input id="sale-units" type="number" min="0"></div>
             </div>
-            <button class="btn" type="submit" style="margin-top:12px">حفظ</button>
+            <div style="margin-top:10px"><label>ملاحظة (اختياري)</label><input id="sale-note" placeholder="مثال: مبيعات عرض الجمعة"></div>
+            <button class="btn" type="submit" id="btn-sale-submit" style="margin-top:12px">حفظ</button>
+            <button class="btn ghost hidden" type="button" id="btn-sale-cancel" style="margin-top:12px">إلغاء التعديل</button>
           </form>
           <div class="twrap" style="margin-top:12px"><table id="sales-table"></table></div>
         </div>

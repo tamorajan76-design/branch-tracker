@@ -1024,6 +1024,8 @@ $("#btn-logout").addEventListener("click", doLogout);
 bindTabs("emp-tabs", renderCurrent);
 bindTabs("mgr-tabs", renderCurrent);
 
+// شاشة الدخول تظهر فوراً عند تحميل الصفحة بدون انتظار الشبكة؛
+// فحص الاتصال والجلسة يتم في الخلفية، ولو وُجدت جلسة مسجلة يُحوَّل للوحة التحكم.
 async function init(){
   if(!SUPABASE_URL || !SUPABASE_ANON_KEY){
     showView("view-setup");
@@ -1032,19 +1034,37 @@ async function init(){
   try{
     sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
     MODE = "supabase";
+  }catch(err){
+    showSetupError(err);
+    return;
+  }
+  showView("view-login");
+  $("#login-msg").innerHTML = '<div class="note"><span class="spin"></span>جارٍ التحقق من الجلسة…</div>';
+  checkSessionInBackground();
+}
+
+async function checkSessionInBackground(){
+  try{
     await sb.from("employees").select("id", { count: "exact", head: true });
     await ensureSeed();
-    if(await restoreSession()) return;
-    showView("view-login");
+    if(await restoreSession()) return; // enterApp() بدّلت العرض إلى لوحة التحكم
+    // لا توجد جلسة مسجلة: أزل رسالة التحقق واترك شاشة الدخول ظاهرة
+    const m = $("#login-msg");
+    if(m && m.textContent.includes("جارٍ التحقق")) m.innerHTML = "";
   }catch(err){
-    MODE = "setup";
-    showView("view-setup");
-    const card = $("#view-setup .card");
-    const warn = document.createElement("div");
-    warn.className = "err";
-    warn.textContent = "تعذر الاتصال بـ Supabase — تأكد من تنفيذ schema.sql وصحة المفاتيح في app.js. التفاصيل: " + (err.message || err);
-    card.prepend(warn);
+    if(currentUser) return; // تم الدخول أثناء الفحص — لا تقاطع المستخدم
+    showSetupError(err);
   }
+}
+
+function showSetupError(err){
+  MODE = "setup";
+  showView("view-setup");
+  const card = $("#view-setup .card");
+  const warn = document.createElement("div");
+  warn.className = "err";
+  warn.textContent = "تعذر الاتصال بـ Supabase — تأكد من تنفيذ schema.sql وصحة المفاتيح في app.js. التفاصيل: " + (err && err.message ? err.message : err);
+  card.prepend(warn);
 }
 $("#btn-demo").addEventListener("click", async () => {
   MODE = "local";
